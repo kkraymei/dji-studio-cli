@@ -12,43 +12,19 @@ ffmpeg only; no window, mouse or clipboard is involved.
 """
 from __future__ import annotations
 
-import functools
-import os
-import subprocess
 import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import quote
 
-from . import analysis, media
-from .errors import CliError, EXIT_INPUT, EXIT_TIMEOUT, EXIT_VALIDATION
+from . import analysis, ffstage, media
+from .errors import CliError, EXIT_INPUT, EXIT_VALIDATION
+from .ffstage import ENCODERS, check_keys as _keys, number as _num, spec_error as _error
 
 TIMELINE_KEYS = {"name", "output", "xml", "items", "remove_silence", "video", "audio_bitrate_kbps", "timeout"}
 ITEM_KEYS = {"clip", "in", "out", "remove_silence"}
 VIDEO_KEYS = {"encoder", "quality", "fps", "width", "height"}
-ENCODERS = ("auto", "hevc_nvenc", "libx265", "h264_nvenc", "libx264")
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
-def _error(message: str) -> CliError:
-    return CliError(EXIT_INPUT, "spec_invalid", message)
-
-
-def _keys(where: str, value, allowed: set[str]) -> None:
-    if not isinstance(value, dict):
-        raise _error(f"{where} must be an object")
-    unknown = sorted(set(value) - allowed)
-    if unknown:
-        raise _error(f"{where}: unknown key(s) {', '.join(unknown)}; allowed: {', '.join(sorted(allowed))}")
-
-
-def _num(where: str, value, low: float, high: float, default=None):
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
-        raise _error(f"{where} must be a number from {low:g} to {high:g}")
-    return float(value)
 
 
 def normalize(raw, clip_ids: list[str], output_dir: Path) -> dict | None:
@@ -155,39 +131,6 @@ def public_cut(cut: dict) -> dict:
 
 # --- render ---------------------------------------------------------------------
 
-@functools.lru_cache(maxsize=None)
-def encoder_works(name: str) -> bool:
-    ffmpeg = media.find_tool("ffmpeg")
-    if not ffmpeg:
-        return False
-    pix = "p010le" if name == "hevc_nvenc" else "yuv420p"
-    try:
-        result = subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-f", "lavfi", "-i",
-                                 "color=c=black:s=256x256:r=30:d=0.2", "-pix_fmt", pix, "-c:v", name, "-f", "null", "-"],
-                                capture_output=True, timeout=30, creationflags=_NO_WINDOW)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0
-
-
-def pick_encoder(requested: str) -> str:
-    if requested != "auto":
-        return requested
-    return "hevc_nvenc" if encoder_works("hevc_nvenc") else "libx265"
-
-
-def _encoder_args(encoder: str, quality: float) -> list[str]:
-    q = f"{quality:g}"
-    if encoder == "hevc_nvenc":
-        return ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", q, "-b:v", "0",
-                "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1"]
-    if encoder == "libx265":
-        return ["-c:v", "libx265", "-preset", "medium", "-crf", q, "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"]
-    if encoder == "h264_nvenc":
-        return ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", q, "-b:v", "0", "-pix_fmt", "yuv420p"]
-    return ["-c:v", "libx264", "-preset", "medium", "-crf", q, "-pix_fmt", "yuv420p"]
-
-
 def _between(segments: list[list[float]], offset: float) -> str:
     # A tenth of a millisecond inside each boundary: the frame at the in point is
     # kept and the frame at the out point is not, despite float rounding.
@@ -219,45 +162,23 @@ def filter_graph(cut: dict) -> str:
 
 def render(timeline: dict, cut: dict, output: Path, on_verified=None) -> dict:
     started = time.monotonic()
-    if output.exists():
-        raise CliError(EXIT_VALIDATION, "output_exists", f"{output} already exists; it is never overwritten")
-    ffmpeg = media.find_tool("ffmpeg")
-    if not ffmpeg:
-        raise CliError(EXIT_VALIDATION, "ffmpeg_missing", "ffmpeg is required for the timeline render")
-    encoder = pick_encoder(timeline["video"]["encoder"])
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temp = output.with_name(f"{output.stem}.partial-{os.getpid()}-{int(time.time())}.mp4")
-    with tempfile.TemporaryDirectory() as scratch:
+    ffstage.refuse_existing(output)
+    ffmpeg = ffstage.ffmpeg_path("the timeline render")
+    encoder = ffstage.pick_encoder(timeline["video"]["encoder"])
+    with ffstage.partial_file(output) as temp, tempfile.TemporaryDirectory() as scratch:
         script = Path(scratch) / "graph.txt"
         script.write_text(filter_graph(cut), encoding="utf-8")
         command = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-v", "error"]
         for piece in cut["pieces"]:
             command += ["-hwaccel", "auto", "-ss", f"{piece['in']:.6f}", "-to", f"{piece['out']:.6f}", "-i", piece["file"]]
         command += ["-/filter_complex", str(script), "-map", "[vout]", "-map", "[aout]",
-                    *_encoder_args(encoder, timeline["video"]["quality"]),
+                    *ffstage.encoder_args(encoder, timeline["video"]["quality"]),
                     "-c:a", "aac", "-b:a", f"{int(timeline['audio_bitrate_kbps'])}k", "-ar", "48000",
                     "-movflags", "+faststart", "-f", "mp4", str(temp)]
-        try:
-            try:
-                completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                                           errors="replace", timeout=timeline["timeout"], creationflags=_NO_WINDOW)
-            except subprocess.TimeoutExpired as exc:
-                raise CliError(EXIT_TIMEOUT, "timeline_timeout",
-                               f"Timeline render exceeded {timeline['timeout']:g} seconds") from exc
-            if completed.returncode != 0:
-                tail = "\n".join((completed.stderr or "").strip().splitlines()[-8:])
-                raise CliError(EXIT_VALIDATION, "timeline_ffmpeg_failed", f"ffmpeg timeline render failed: {tail[-800:]}")
-            verification = _verify(temp, cut, timeline["timeout"])
-            verification["encoder"] = encoder
-            if on_verified:
-                on_verified(verification["sha256"])
-            try:
-                os.rename(temp, output)  # never replaces an existing file
-            except FileExistsError as exc:
-                raise CliError(EXIT_VALIDATION, "output_exists", f"{output} appeared during the render") from exc
-        finally:
-            if temp.exists():
-                temp.unlink()
+        ffstage.run(command, timeline["timeout"], "ffmpeg timeline render",
+                    timeout_code="timeline_timeout", failed_code="timeline_ffmpeg_failed")
+        verification = {**_verify(temp, cut, timeline["timeout"]), "encoder": encoder}
+        verification["sha256"] = ffstage.publish(temp, output, on_verified)
     verification["elapsed_ms"] = round((time.monotonic() - started) * 1000)
     return verification
 
@@ -277,7 +198,7 @@ def _verify(path: Path, cut: dict, timeout: float) -> dict:
         failures.append("no audio stream")
     if failures:
         raise CliError(EXIT_VALIDATION, "timeline_validation_failed", "; ".join(failures))
-    return {"ok": True, "sha256": media.sha256_file(path), "size": info["size"], "duration": info["duration"],
+    return {"ok": True, "size": info["size"], "duration": info["duration"],
             "video_frames": frames, "expected_frames": expected_frames, "fps": info["fps"],
             "width": info["width"], "height": info["height"], "video_codec": info["video_codec"],
             "segment_count": cut["segment_count"]}
@@ -397,17 +318,10 @@ def build_xml(timeline: dict, cut: dict) -> bytes:
 
 
 def write_xml(timeline: dict, cut: dict, output: Path) -> dict:
-    if output.exists():
-        raise CliError(EXIT_VALIDATION, "output_exists", f"{output} already exists; it is never overwritten")
+    ffstage.refuse_existing(output)
     data = build_xml(timeline, cut)
     ET.fromstring(data.split(b"\n", 2)[2])  # must parse back
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temp = output.with_name(f"{output.stem}.partial-{os.getpid()}.xml")
-    temp.write_bytes(data)
-    try:
-        os.rename(temp, output)
-    except FileExistsError as exc:
-        temp.unlink()
-        raise CliError(EXIT_VALIDATION, "output_exists", f"{output} appeared while writing") from exc
-    return {"sha256": media.sha256_file(output), "size": output.stat().st_size,
-            "clipitems": cut["segment_count"]}
+    with ffstage.partial_file(output) as temp:
+        temp.write_bytes(data)
+        digest = ffstage.publish(temp, output)
+    return {"sha256": digest, "size": len(data), "clipitems": cut["segment_count"]}

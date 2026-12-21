@@ -17,43 +17,20 @@ from __future__ import annotations
 
 import hashlib
 import math
-import os
 import shutil
-import subprocess
 import tempfile
 import time
 from pathlib import Path
 
-from . import analysis, media
-from .errors import CliError, EXIT_INPUT, EXIT_TIMEOUT, EXIT_VALIDATION
+from . import analysis, ffstage, media
+from .errors import CliError, EXIT_INPUT, EXIT_VALIDATION
+from .ffstage import ENCODERS, check_keys as _keys, number as _num, spec_error as _error
 
 EFFECT_KEYS = {"reframe", "stabilize", "crop", "scale", "denoise", "grade", "lut", "sharpen", "video", "timeout"}
 REFRAME_KEYS = {"yaw", "pitch", "roll", "h_fov", "width", "height", "keyframes", "update_hz"}
 KEYFRAME_KEYS = {"t", "yaw", "pitch", "roll", "h_fov"}
 GRADE_KEYS = {"exposure_ev", "contrast", "saturation", "gamma", "temperature_k", "vibrance"}
 VIDEO_KEYS = {"encoder", "quality"}
-ENCODERS = ("auto", "hevc_nvenc", "libx265", "h264_nvenc", "libx264")
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
-def _error(message: str) -> CliError:
-    return CliError(EXIT_INPUT, "spec_invalid", message)
-
-
-def _keys(where: str, value, allowed: set[str]) -> None:
-    if not isinstance(value, dict):
-        raise _error(f"{where} must be an object")
-    unknown = sorted(set(value) - allowed)
-    if unknown:
-        raise _error(f"{where}: unknown key(s) {', '.join(unknown)}; allowed: {', '.join(sorted(allowed))}")
-
-
-def _num(where: str, value, low: float, high: float, default=None):
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
-        raise _error(f"{where} must be a number from {low:g} to {high:g}")
-    return float(value)
 
 
 def _even(where: str, value, default=None):
@@ -232,10 +209,6 @@ def keyframe_commands(reframe: dict, duration: float, fps: float) -> str:
     return "\n".join(lines) + "\n"
 
 
-def command_count(reframe: dict, duration: float, fps: float) -> int:
-    return keyframe_commands(reframe, duration, fps).count("[enter]")
-
-
 def _lutyuv(grade: dict) -> str | None:
     gain = 2 ** grade["exposure_ev"]
     if gain == 1 and grade["contrast"] == 1 and grade["gamma"] == 1 and grade["saturation"] == 1:
@@ -299,20 +272,8 @@ def graph(params: dict, stab_pass: int | None = None) -> str:
 
 # --- render ---------------------------------------------------------------------
 
-def _encoder_args(encoder: str, quality: float) -> list[str]:
-    from .timeline import _encoder_args as shared
-    return shared(encoder, quality)
-
-
-def _ffmpeg(command: list[str], cwd: str, timeout: float, what: str) -> None:
-    try:
-        completed = subprocess.run(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                                   errors="replace", timeout=timeout, creationflags=_NO_WINDOW)
-    except subprocess.TimeoutExpired as exc:
-        raise CliError(EXIT_TIMEOUT, "effects_timeout", f"{what} exceeded {timeout:g} seconds") from exc
-    if completed.returncode != 0:
-        tail = "\n".join((completed.stderr or "").strip().splitlines()[-8:])
-        raise CliError(EXIT_VALIDATION, "effects_ffmpeg_failed", f"{what} failed: {tail[-800:]}")
+def _run(command: list[str], cwd: str, timeout: float, what: str) -> None:
+    ffstage.run(command, timeout, what, cwd=cwd, timeout_code="effects_timeout", failed_code="effects_ffmpeg_failed")
 
 
 def is_equirectangular(info: dict) -> bool:
@@ -320,13 +281,9 @@ def is_equirectangular(info: dict) -> bool:
 
 
 def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
-    from .timeline import pick_encoder
     started = time.monotonic()
-    if output.exists():
-        raise CliError(EXIT_VALIDATION, "output_exists", f"{output} already exists; it is never overwritten")
-    ffmpeg = media.find_tool("ffmpeg")
-    if not ffmpeg:
-        raise CliError(EXIT_VALIDATION, "ffmpeg_missing", "ffmpeg is required for the effects stage")
+    ffstage.refuse_existing(output)
+    ffmpeg = ffstage.ffmpeg_path("the effects stage")
     info = analysis.describe(source)
     warnings = []
     if params["reframe"] and not is_equirectangular(info):
@@ -336,11 +293,9 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
         warnings.append("the source looks like a 360 panorama; re-encoding drops its 360 metadata")
     if params["stabilize"]:
         warnings.append("stabilize (vidstab) works in 8 bits: the stabilised video is 8-bit precision")
-    encoder = pick_encoder(params["video"]["encoder"])
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temp = output.with_name(f"{output.stem}.partial-{os.getpid()}-{int(time.time())}.mp4")
+    encoder = ffstage.pick_encoder(params["video"]["encoder"])
     timeout = params["timeout"]
-    with tempfile.TemporaryDirectory() as work:
+    with ffstage.partial_file(output) as temp, tempfile.TemporaryDirectory() as work:
         if params["lut"]:
             shutil.copyfile(params["lut"]["path"], Path(work) / "grade.cube")
         if params["reframe"] and params["reframe"]["keyframes"]:
@@ -348,37 +303,27 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
                 keyframe_commands(params["reframe"], info["duration"], info["fps"] or 30.0), encoding="utf-8")
         # Hardware decoding when a GPU decoder exists (filters still run on the CPU).
         base = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-v", "error", "-hwaccel", "auto", "-i", str(source)]
-        try:
-            if params["stabilize"]:
-                _ffmpeg(base + ["-map", "0:v:0", "-vf", graph(params, stab_pass=1), "-f", "null", "-"],
-                        work, timeout, "stabilisation analysis")
-            _ffmpeg(base + ["-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-vf", graph(params),
-                            *_encoder_args(encoder, params["video"]["quality"]), "-c:a", "copy",
-                            "-movflags", "+faststart", "-f", "mp4", str(temp)], work, timeout, "effects render")
-            out = analysis.describe(temp)
-            frames = media.full_decode(temp, timeout=timeout)
-            failures = []
-            source_frames = info["frames"]
-            if frames is not None and frames != source_frames:
-                # The header count includes frames an edit list hides (e.g. a cut
-                # that does not start on a keyframe): count what really decodes.
-                source_frames = media.full_decode(source, timeout=timeout)
-            if frames is not None and source_frames is not None and frames != source_frames:
-                failures.append(f"{frames} video frames, the source decodes to {source_frames}")
-            if info["has_audio"] and not out["has_audio"]:
-                failures.append("the audio stream was lost")
-            if failures:
-                raise CliError(EXIT_VALIDATION, "effects_validation_failed", "; ".join(failures))
-            digest = media.sha256_file(temp)
-            if on_verified:
-                on_verified(digest)
-            try:
-                os.rename(temp, output)
-            except FileExistsError as exc:
-                raise CliError(EXIT_VALIDATION, "output_exists", f"{output} appeared during the render") from exc
-        finally:
-            if temp.exists():
-                temp.unlink()
+        if params["stabilize"]:
+            _run(base + ["-map", "0:v:0", "-vf", graph(params, stab_pass=1), "-f", "null", "-"],
+                 work, timeout, "stabilisation analysis")
+        _run(base + ["-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-vf", graph(params),
+                     *ffstage.encoder_args(encoder, params["video"]["quality"]), "-c:a", "copy",
+                     "-movflags", "+faststart", "-f", "mp4", str(temp)], work, timeout, "effects render")
+        out = analysis.describe(temp)
+        frames = media.full_decode(temp, timeout=timeout)
+        failures = []
+        source_frames = info["frames"]
+        if frames is not None and frames != source_frames:
+            # The header count includes frames an edit list hides (e.g. a cut
+            # that does not start on a keyframe): count what really decodes.
+            source_frames = media.full_decode(source, timeout=timeout)
+        if frames is not None and source_frames is not None and frames != source_frames:
+            failures.append(f"{frames} video frames, the source decodes to {source_frames}")
+        if info["has_audio"] and not out["has_audio"]:
+            failures.append("the audio stream was lost")
+        if failures:
+            raise CliError(EXIT_VALIDATION, "effects_validation_failed", "; ".join(failures))
+        digest = ffstage.publish(temp, output, on_verified)
     return {"ok": True, "sha256": digest, "size": out["size"], "duration": out["duration"], "video_frames": frames,
             "source_frames": source_frames, "width": out["width"], "height": out["height"], "fps": out["fps"],
             "video_codec": out["video_codec"], "pix_fmt": out["pix_fmt"], "encoder": encoder,

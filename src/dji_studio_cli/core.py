@@ -5,7 +5,6 @@ import json
 import os
 import tempfile
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -15,6 +14,7 @@ from .errors import (
     CliError, EXIT_EXPORT, EXIT_INPUT, EXIT_OK, EXIT_TIMEOUT, EXIT_VALIDATION,
 )
 from .models import DraftInfo, JobResult, JobSpec
+from .media import sha256_file
 from . import studio
 
 
@@ -139,14 +139,6 @@ def _result(spec: JobSpec, status: str, elapsed_ms: int, error=None, verificatio
         error=error,
         verification=verification,
     )
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _same_path(left: str | os.PathLike | None, right: str | os.PathLike | None) -> bool:
@@ -338,7 +330,7 @@ def _checkpoint_sha(entry: dict) -> str:
 def _verify_artifact(path: Path, expected_sha: str, expected_size=None, *, final: bool) -> str:
     try:
         size = path.stat().st_size
-        actual_sha = _sha256_file(path)
+        actual_sha = sha256_file(path)
     except OSError as exc:
         raise CliError(
             EXIT_VALIDATION,
@@ -675,7 +667,8 @@ def execute_job(
             raise CliError(EXIT_VALIDATION, "invalid_verification", "Output validator returned no verification object")
         try:
             artifact_size = staging.stat().st_size
-            artifact_sha256 = _sha256_file(staging)
+            # validate_output has just hashed this file; any other validator's value is not trusted.
+            artifact_sha256 = verification["sha256"] if validator is validate_output else sha256_file(staging)
         except OSError as exc:
             raise CliError(EXIT_VALIDATION, "validated_artifact_unreadable", f"Cannot checkpoint the validated export: {exc}") from exc
     except CliError as exc:

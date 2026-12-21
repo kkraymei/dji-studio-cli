@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import PANORAMA_8K, PANORAMA_PRESETS, DEFAULT_PRESET, PANORAMA_PRESET, AVC_PRESET
+from . import PANORAMA_8K, PANORAMA_PRESETS, DEFAULT_PRESET, AVC_PRESET
 from .errors import CliError, EXIT_VALIDATION
 
 
@@ -128,7 +128,7 @@ def full_decode(path: Path, timeout: float = 120.0) -> int | None:
     return frames
 
 
-def _rate(value: str | None) -> float:
+def parse_rate(value: str | None) -> float:
     if not value:
         return 0.0
     try:
@@ -174,7 +174,7 @@ def validate_output(path: Path, expected_duration: float, preset: str = DEFAULT_
         "width": (video.get("width"), expected_width),
         "height": (video.get("height"), expected_height),
         "pixel_format": (video.get("pix_fmt"), "yuv420p" if avc else "yuv420p10le"),
-        "frame_rate": (round(_rate(video.get("avg_frame_rate")), 3), expected_frame_rate),
+        "frame_rate": (round(parse_rate(video.get("avg_frame_rate")), 3), expected_frame_rate),
         "color_space": (video.get("color_space"), "bt709"),
         "color_transfer": (video.get("color_transfer"), "bt709"),
         "color_primaries": (video.get("color_primaries"), "bt709"),

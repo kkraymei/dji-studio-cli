@@ -9,7 +9,7 @@ from .draft_verify import verify_draft
 from .errors import CliError, EXIT_EXPORT, EXIT_INPUT, EXIT_TIMEOUT, EXIT_UNSUPPORTED
 from .models import DraftInfo, JobSpec, NativeTask
 from .windows import (
-    WindowRect, activate_window, click, click_relative, drag_slow, find_dji_window, paste_text,
+    WindowRect, activate_window, click, drag_slow, find_dji_window, paste_text,
     pixel_rgb, press, repeat_key, wait_until, window_process_path, import_dialog, list_visible_windows, submit_import_dialog,
     defer_studio_update, wheel, move, set_input_target, input_desktop_available,
     message_mode, studio_windows_by_desktop, current_desktop_name, window_pixels,

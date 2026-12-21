@@ -5,20 +5,17 @@ video frame grid so that cut video and cut audio keep the same length.
 """
 from __future__ import annotations
 
-import json
 import math
 import re
-import subprocess
 import sys
 import time
 from pathlib import Path
 
-from . import media
-from .errors import CliError, EXIT_INPUT, EXIT_OK, EXIT_TIMEOUT, EXIT_VALIDATION
+from . import ffstage, media
+from .errors import CliError, EXIT_INPUT, EXIT_OK
 
 SILENCE_KEYS = {"noise_db", "min_silence_s", "pad_s", "min_keep_s"}
 SILENCE_DEFAULTS = {"noise_db": -35.0, "min_silence_s": 0.5, "pad_s": 0.15, "min_keep_s": 0.3}
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _SILENCE_START = re.compile(r"silence_start:\s*(-?[\d.]+)")
 _SILENCE_END = re.compile(r"silence_end:\s*(-?[\d.]+)")
 _SCENE = re.compile(r"lavfi\.scd\.score:\s*([\d.]+),\s*lavfi\.scd\.time:\s*([\d.]+)")
@@ -31,48 +28,16 @@ def silence_params(where: str, value) -> dict | None:
     if value is True:
         value = {}
     if not isinstance(value, dict):
-        raise CliError(EXIT_INPUT, "spec_invalid", f"{where} must be an object, true or false")
-    unknown = sorted(set(value) - SILENCE_KEYS)
-    if unknown:
-        raise CliError(EXIT_INPUT, "spec_invalid",
-                       f"{where}: unknown key(s) {', '.join(unknown)}; allowed: {', '.join(sorted(SILENCE_KEYS))}")
+        raise ffstage.spec_error(f"{where} must be an object, true or false")
+    ffstage.check_keys(where, value, SILENCE_KEYS)
     limits = {"noise_db": (-90, -10), "min_silence_s": (0.1, 30), "pad_s": (0, 2), "min_keep_s": (0, 10)}
-    result = {}
-    for key, default in SILENCE_DEFAULTS.items():
-        number = value.get(key, default)
-        low, high = limits[key]
-        if isinstance(number, bool) or not isinstance(number, (int, float)) or not low <= number <= high:
-            raise CliError(EXIT_INPUT, "spec_invalid", f"{where}.{key} must be a number from {low:g} to {high:g}")
-        result[key] = float(number)
-    return result
-
-
-def _ffmpeg() -> str:
-    path = media.find_tool("ffmpeg")
-    if not path:
-        raise CliError(EXIT_VALIDATION, "ffmpeg_missing", "ffmpeg is required for analysis")
-    return path
+    return {key: ffstage.number(f"{where}.{key}", value.get(key), *limits[key], default)
+            for key, default in SILENCE_DEFAULTS.items()}
 
 
 def _run(command: list[str], timeout: float, what: str) -> str:
-    try:
-        completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                   timeout=timeout, creationflags=_NO_WINDOW)
-    except subprocess.TimeoutExpired as exc:
-        raise CliError(EXIT_TIMEOUT, "analysis_timeout", f"{what} exceeded {timeout:g} seconds") from exc
-    if completed.returncode != 0:
-        tail = "\n".join((completed.stderr or "").strip().splitlines()[-6:])
-        raise CliError(EXIT_VALIDATION, "analysis_failed", f"{what} failed: {tail[-600:]}")
-    return completed.stderr or ""
-
-
-def _rate(value: str | None) -> float | None:
-    try:
-        num, _, den = (value or "").partition("/")
-        rate = float(num) / float(den or 1)
-        return rate if rate > 0 else None
-    except (ValueError, ZeroDivisionError):
-        return None
+    return ffstage.run([ffstage.ffmpeg_path("analysis"), *command], timeout, what,
+                       timeout_code="analysis_timeout", failed_code="analysis_failed")
 
 
 def describe(path: Path) -> dict:
@@ -82,7 +47,7 @@ def describe(path: Path) -> dict:
     audio = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), None)
     if video is None:
         raise CliError(EXIT_INPUT, "source_has_no_video", f"{path} has no video stream")
-    fps = _rate(video.get("r_frame_rate")) or _rate(video.get("avg_frame_rate"))
+    fps = media.parse_rate(video.get("r_frame_rate")) or media.parse_rate(video.get("avg_frame_rate")) or None
     duration = float(video.get("duration") or info.get("format", {}).get("duration") or 0)
     return {
         "path": str(path), "duration": duration, "fps": fps, "fps_fraction": video.get("r_frame_rate"),
@@ -98,7 +63,7 @@ def describe(path: Path) -> dict:
 def silences(path: Path, noise_db: float, min_silence_s: float, start: float = 0.0, end: float | None = None,
              timeout: float = 600.0) -> list[list[float]]:
     """Silent intervals within [start, end), in seconds of the file."""
-    command = [_ffmpeg(), "-hide_banner", "-nostdin", "-nostats", "-v", "info"]
+    command = ["-hide_banner", "-nostdin", "-nostats", "-v", "info"]
     if start:
         command += ["-ss", f"{start:.6f}"]
     if end is not None:
@@ -123,8 +88,8 @@ def silences(path: Path, noise_db: float, min_silence_s: float, start: float = 0
 
 def scenes(path: Path, threshold: float = 10.0, timeout: float = 1800.0) -> list[dict]:
     """Scene cut times (scdet on a 320 px wide copy of the video)."""
-    text = _run([_ffmpeg(), "-hide_banner", "-nostdin", "-nostats", "-v", "info", "-i", str(path), "-map", "0:v:0",
-                 "-vf", f"scale=320:-2,scdet=threshold={threshold:g}", "-f", "null", "-"], timeout, "scene detection")
+    text = _run(["-hide_banner", "-nostdin", "-nostats", "-v", "info", "-i", str(path), "-map", "0:v:0", "-vf",
+                 f"scale=320:-2,scdet=threshold={threshold:g}", "-f", "null", "-"], timeout, "scene detection")
     return [{"time": round(float(t), 3), "score": round(float(s), 2)} for s, t in _SCENE.findall(text)]
 
 

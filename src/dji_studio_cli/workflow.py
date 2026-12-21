@@ -41,6 +41,7 @@ from pathlib import Path
 from . import audio, effects as effects_stage, timeline as timeline_stage
 from . import DEFAULT_PRESET, PANORAMA_8K, PANORAMA_PRESET, PANORAMA_PRESETS, AVC_PRESET
 from .errors import CliError, EXIT_INPUT, EXIT_OK, EXIT_TIMEOUT, EXIT_UNSUPPORTED
+from .ffstage import check_keys as _check_keys, spec_error as _spec_error
 
 SPEC_VERSION = 1
 RAW_SUFFIXES = {".osv", ".mp4", ".mov", ".m4v"}
@@ -60,18 +61,6 @@ def _canonical(value) -> str:
 
 def _digest(value) -> str:
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
-
-
-def _spec_error(message: str) -> CliError:
-    return CliError(EXIT_INPUT, "spec_invalid", message)
-
-
-def _check_keys(where: str, value, allowed: set[str]) -> None:
-    if not isinstance(value, dict):
-        raise _spec_error(f"{where} must be an object")
-    unknown = sorted(set(value) - allowed)
-    if unknown:
-        raise _spec_error(f"{where}: unknown key(s) {', '.join(unknown)}; allowed: {', '.join(sorted(allowed))}")
 
 
 def _dji_params(where: str, defaults: dict | None, override) -> dict | None:

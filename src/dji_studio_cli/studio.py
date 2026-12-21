@@ -161,10 +161,6 @@ def discover_drafts() -> list[dict]:
     return rows
 
 
-def _normal_project_path(path: Path) -> Path:
-    return path.resolve()
-
-
 def _proj_files(folder: Path, attempts: int = 6) -> list[Path]:
     """List autosaved projects without racing Studio's rename-as-save cycle."""
     for attempt in range(attempts):
@@ -274,13 +270,6 @@ def read_draft(identifier: str | Path | None) -> DraftInfo:
         project_raw_sha256=hashlib.sha256(raw_bytes).hexdigest(),
         timeline_ticks=timeline_ticks,
     )
-
-
-def latest_proj(draft: DraftInfo) -> Path:
-    files = _proj_files(Path(draft.root))
-    if not files:
-        raise CliError(EXIT_INPUT, "draft_unreadable", "Draft project file disappeared")
-    return files[0]
 
 
 def read_setting_export_folder() -> str | None:

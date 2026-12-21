@@ -14,7 +14,7 @@ from .backend import StudioGuiBackend
 from .core import Ledger, execute_job, job_identity, prepare_job
 from .errors import (
     CliError, EXIT_EXPORT, EXIT_INPUT, EXIT_OK, EXIT_PARTIAL, EXIT_TIMEOUT,
-    EXIT_UNSUPPORTED, EXIT_VALIDATION,
+    EXIT_UNSUPPORTED,
 )
 from .models import JobResult, JobSpec
 from . import headless, media, studio

@@ -12,38 +12,19 @@ overwritten.
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
 import time
 from pathlib import Path
 
-from . import media
-from .errors import CliError, EXIT_INPUT, EXIT_TIMEOUT, EXIT_VALIDATION
+from . import ffstage, media
+from .errors import CliError, EXIT_INPUT, EXIT_VALIDATION
+from .ffstage import check_keys as _keys, number as _number
 
 AUDIO_KEYS = {"highpass_hz", "lowpass_hz", "denoise_db", "compressor", "gain_db", "loudness", "bitrate_kbps", "timeout"}
 COMPRESSOR_KEYS = {"threshold_db", "ratio", "attack_ms", "release_ms", "makeup_db"}
 LOUDNESS_KEYS = {"integrated_lufs", "true_peak_db", "lra"}
 SAMPLE_RATE = 48000
 LOUDNESS_TOLERANCE_LU = 1.0
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
-def _number(where: str, value, low: float, high: float, default=None):
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
-        raise CliError(EXIT_INPUT, "spec_invalid", f"{where} must be a number from {low:g} to {high:g}")
-    return float(value)
-
-
-def _keys(where: str, value, allowed: set[str]) -> None:
-    if not isinstance(value, dict):
-        raise CliError(EXIT_INPUT, "spec_invalid", f"{where} must be an object")
-    unknown = sorted(set(value) - allowed)
-    if unknown:
-        raise CliError(EXIT_INPUT, "spec_invalid",
-                       f"{where}: unknown key(s) {', '.join(unknown)}; allowed: {', '.join(sorted(allowed))}")
 
 
 def normalize(where: str, defaults: dict, override: dict) -> dict:
@@ -60,7 +41,7 @@ def normalize(where: str, defaults: dict, override: dict) -> dict:
         "compressor": None, "loudness": None,
     }
     if result["highpass_hz"] and result["lowpass_hz"] and result["highpass_hz"] >= result["lowpass_hz"]:
-        raise CliError(EXIT_INPUT, "spec_invalid", f"{where}.audio.highpass_hz must be below lowpass_hz")
+        raise ffstage.spec_error(f"{where}.audio.highpass_hz must be below lowpass_hz")
     compressor = merged.get("compressor")
     if compressor is not None:
         _keys(f"{where}.audio.compressor", compressor, COMPRESSOR_KEYS)
@@ -135,23 +116,9 @@ def _duration(stream: dict) -> float | None:
         return None
 
 
-def _ffmpeg() -> str:
-    path = media.find_tool("ffmpeg")
-    if not path:
-        raise CliError(EXIT_VALIDATION, "ffmpeg_missing", "ffmpeg is required for the audio stage")
-    return path
-
-
-def _run(command: list[str], timeout: float, what: str) -> subprocess.CompletedProcess:
-    try:
-        completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                   timeout=timeout, creationflags=_NO_WINDOW)
-    except subprocess.TimeoutExpired as exc:
-        raise CliError(EXIT_TIMEOUT, "audio_timeout", f"ffmpeg {what} exceeded {timeout:g} seconds") from exc
-    if completed.returncode != 0:
-        tail = "\n".join((completed.stderr or "").strip().splitlines()[-8:])
-        raise CliError(EXIT_VALIDATION, "audio_ffmpeg_failed", f"ffmpeg {what} failed: {tail[-800:]}")
-    return completed
+def _run(command: list[str], timeout: float, what: str) -> str:
+    return ffstage.run([ffstage.ffmpeg_path("the audio stage"), *command], timeout, f"ffmpeg {what}",
+                       timeout_code="audio_timeout", failed_code="audio_ffmpeg_failed")
 
 
 def _last_json(text: str) -> dict:
@@ -168,9 +135,9 @@ def _last_json(text: str) -> dict:
 def measure_loudnorm(source: Path, params: dict, timeout: float) -> dict:
     """First loudnorm pass, measured after the other filters."""
     chain = ",".join(pre_filters(params) + [_loudnorm(params, None)])
-    completed = _run([_ffmpeg(), "-hide_banner", "-nostdin", "-nostats", "-v", "info", "-i", str(source),
-                      "-map", "0:a:0", "-af", chain, "-f", "null", "-"], timeout, "loudness measurement")
-    measured = _last_json(completed.stderr or "")
+    text = _run(["-hide_banner", "-nostdin", "-nostats", "-v", "info", "-i", str(source),
+                 "-map", "0:a:0", "-af", chain, "-f", "null", "-"], timeout, "loudness measurement")
+    measured = _last_json(text)
     for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"):
         value = measured.get(key)
         try:
@@ -188,10 +155,9 @@ _EBU_PEAK = re.compile(r"True peak:\s*Peak:\s*(-?[\d.]+|-inf)\s*dBFS", re.S)
 
 def measure_output(path: Path, timeout: float) -> dict:
     """Decode the whole audio stream (errors fail it) and measure R128 loudness."""
-    completed = _run([_ffmpeg(), "-hide_banner", "-nostdin", "-nostats", "-v", "info", "-xerror", "-i", str(path),
-                      "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"],
-                     timeout, "output audio decode")
-    text = completed.stderr or ""
+    text = _run(["-hide_banner", "-nostdin", "-nostats", "-v", "info", "-xerror", "-i", str(path),
+                 "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"],
+                timeout, "output audio decode")
     found_i, found_peak = _EBU_I.findall(text), _EBU_PEAK.findall(text)
     as_float = lambda v: None if v == "-inf" else float(v)
     return {"integrated_lufs": as_float(found_i[-1]) if found_i else None,
@@ -214,8 +180,7 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
     """
     started = time.monotonic()
     timeout = params["timeout"]
-    if output.exists():
-        raise CliError(EXIT_VALIDATION, "output_exists", f"{output} already exists; it is never overwritten")
+    ffstage.refuse_existing(output)
     source_info = media.probe(source)
     source_video, source_audio = _streams(source_info, "video"), _streams(source_info, "audio")
     if not source_video:
@@ -225,16 +190,14 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
     measured = measure_loudnorm(source, params, timeout) if params["loudness"] else None
     audio_seconds = _duration(source_audio[0])
     chain = filter_chain(params, measured, audio_seconds)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temp = output.with_name(f"{output.stem}.partial-{os.getpid()}-{int(time.time())}.mp4")
-    try:
-        completed = _run([
-            _ffmpeg(), "-hide_banner", "-nostdin", "-nostats", "-v", "info", "-i", str(source),
+    with ffstage.partial_file(output) as temp:
+        log = _run([
+            "-hide_banner", "-nostdin", "-nostats", "-v", "info", "-i", str(source),
             "-map", "0:v:0", "-map", "0:a:0", "-map_metadata", "0", "-c:v", "copy",
             "-af", chain, "-c:a", "aac", "-b:a", f"{int(params['bitrate_kbps'])}k",
             "-ar", str(SAMPLE_RATE), "-movflags", "+faststart", "-f", "mp4", str(temp),
         ], timeout, "audio render")
-        normalization = _last_json(completed.stderr or "").get("normalization_type") if params["loudness"] else None
+        normalization = _last_json(log).get("normalization_type") if params["loudness"] else None
         out_info = media.probe(temp)
         out_video, out_audio = _streams(out_info, "video"), _streams(out_info, "audio")
         failures = []
@@ -268,16 +231,7 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
             warnings.append(f"true peak {loudness['true_peak_dbfs']:g} dBFS is above the {target['true_peak_db']:g} dB limit")
         if failures:
             raise CliError(EXIT_VALIDATION, "audio_validation_failed", "; ".join(failures))
-        digest = media.sha256_file(temp)
-        if on_verified:
-            on_verified(digest)
-        try:
-            os.rename(temp, output)  # fails instead of replacing an existing file
-        except FileExistsError as exc:
-            raise CliError(EXIT_VALIDATION, "output_exists", f"{output} appeared during the render") from exc
-    finally:
-        if temp.exists():
-            temp.unlink()
+        digest = ffstage.publish(temp, output, on_verified)
     return {
         "ok": True, "sha256": digest, "size": output.stat().st_size, "duration": out_duration,
         "video_codec": out_video[0].get("codec_name"), "video_frames": out_video[0].get("nb_frames"),
