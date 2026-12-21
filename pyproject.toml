@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dji-studio-cli"
+version = "0.1.0"
+description = "Windows DJI Studio CLI and MCP server for native drafting, export and recovery"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+dji-studio-mcp = "dji_studio_cli.mcp_server:main"
+dji-studio = "dji_studio_cli.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
