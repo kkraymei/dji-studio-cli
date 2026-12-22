@@ -272,7 +272,8 @@ TOOLS = TOOLS + (
         name="analyze",
         description=(
             "Read-only. Analyse one video file for a rough cut: duration, frame rate, silent intervals and the "
-            "speech segments left after removing them, optionally scene cuts. Use the result to write timeline "
+            "speech segments left after removing them, optionally scene cuts and how far a handheld 360 panorama is "
+            "tilted and turned. Use the result to write timeline "
             "items (clip, in, out) or a remove_silence rule into the spec, then call plan."
         ),
         input_schema={
@@ -291,6 +292,9 @@ TOOLS = TOOLS + (
                            "description": "Also detect scene cuts (decodes the whole video; slower)."},
                 "scene_threshold": {"type": "number", "minimum": 0, "maximum": 100, "default": 10,
                                     "description": "Scene-cut sensitivity (scdet threshold); only with scenes."},
+                "level": {"type": "boolean", "default": False,
+                          "description": "For a 2:1 panorama: measure tilt and heading over time (takes up to twice the "
+                                         "clip's length). If it is tilted or turns, set effects.reframe.level in the spec."},
             },
             "required": ["input"],
             "additionalProperties": False,
@@ -600,6 +604,8 @@ def build_cli_args(tool_name: str, arguments: dict[str, Any]) -> list[str]:
                 result.append(f"{flag}={_format_number(arguments[key])}")
         if arguments.get("scenes", False):
             result.append("--scenes")
+        if arguments.get("level", False):
+            result.append("--level")
         result.extend(["--", arguments["input"]])
         return result
 

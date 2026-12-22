@@ -639,6 +639,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--min-keep", type=float, default=0.3, help="drop speech segments shorter than this (default 0.3)")
     analyze.add_argument("--scenes", action="store_true", help="also detect scene cuts (decodes the video; slower)")
     analyze.add_argument("--scene-threshold", type=float, default=10.0, help="scdet threshold 0-100 (default 10)")
+    analyze.add_argument("--level", action="store_true", help="also measure how far a 360 panorama is tilted and turned (slow; needs numpy)")
     analyze.add_argument("--timeout", type=float, default=1800.0, help="per-pass timeout in seconds")
     analyze.add_argument("--json", action="store_true")
     analyze.set_defaults(func=analysis.cmd_analyze)

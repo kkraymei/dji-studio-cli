@@ -170,7 +170,7 @@ def render(timeline: dict, cut: dict, output: Path, on_verified=None) -> dict:
         script.write_text(filter_graph(cut), encoding="utf-8")
         command = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-v", "error"]
         for piece in cut["pieces"]:
-            command += ["-hwaccel", "auto", "-ss", f"{piece['in']:.6f}", "-to", f"{piece['out']:.6f}", "-i", piece["file"]]
+            command += [*ffstage.hwaccel_args(str(piece["file"])), "-ss", f"{piece['in']:.6f}", "-to", f"{piece['out']:.6f}", "-i", piece["file"]]
         command += ["-/filter_complex", str(script), "-map", "[vout]", "-map", "[aout]",
                     *ffstage.encoder_args(encoder, timeline["video"]["quality"]),
                     "-c:a", "aac", "-b:a", f"{int(timeline['audio_bitrate_kbps'])}k", "-ar", "48000",

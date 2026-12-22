@@ -39,7 +39,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import audio, effects as effects_stage, timeline as timeline_stage
+from . import audio, effects as effects_stage, level, timeline as timeline_stage
 from . import DEFAULT_PRESET, PANORAMA_8K, PANORAMA_PRESET, PANORAMA_PRESETS, AVC_PRESET
 from .errors import CliError, EXIT_INPUT, EXIT_OK, EXIT_TIMEOUT, EXIT_UNSUPPORTED
 from .ffstage import check_keys as _check_keys, spec_error as _spec_error
@@ -417,6 +417,8 @@ def build_plan(spec_path: Path) -> dict:
         if (clip["effects"] or {}).get("reframe") and clip["dji"] and clip["dji"]["preset"] not in PANORAMA_PRESETS:
             blockers.append({"code": "reframe_needs_panorama",
                              "message": "effects.reframe needs a panorama dji preset (panorama or panorama-8k)"})
+        if ((clip["effects"] or {}).get("reframe") or {}).get("level") and not level.numpy_available():
+            blockers.append({"code": "numpy_missing", "message": level.NUMPY_HINT})
         params = {"source": clip["source"], "source_fingerprint": resolved.get("fingerprint"),
                   "output": clip["output"], "dji": clip["dji"]}
         for optional in ("effects", "audio"):

@@ -144,6 +144,12 @@ def cmd_analyze(args) -> int:
             payload.update(silences=None, speech_segments=None)
         if args.scenes:
             payload["scenes"] = scenes(path, args.scene_threshold, timeout=args.timeout)
+        if args.level:
+            from . import effects, level  # both import this module
+            if not effects.is_equirectangular(info):
+                raise CliError(EXIT_INPUT, "level_needs_equirect",
+                               f"--level needs a 2:1 equirectangular panorama; {path.name} is {info['width']}x{info['height']}")
+            payload["level"] = level.summary(level.measure(path, args.timeout))
         payload["elapsed_ms"] = round((time.monotonic() - started) * 1000)
     except CliError as exc:
         payload = {"type": "analysis", "status": "failed", "path": str(path), "error": exc.as_error()}
@@ -161,6 +167,11 @@ def cmd_analyze(args) -> int:
                   f"silence {payload['silent_seconds']:.2f}s")
             for s, e in payload["speech_segments"]:
                 print(f"    keep {s:.3f} - {e:.3f}")
+        if "level" in payload:
+            found = payload["level"]
+            print(f"  level: tilted up to {found['tilt_deg_max']:g} deg (median {found['tilt_deg_median']:g}), heading moves over "
+                  f"{found['heading_deg_range']:g} deg, vertical +/-{found['vertical_uncertainty_deg']:g} deg"
+                  + ("" if found["horizon_reliable"] else " - NOT dependable"))
         if "scenes" in payload:
             print("  scenes: " + ", ".join(f"{s['time']:.2f}" for s in payload["scenes"]))
     return EXIT_OK

@@ -9,6 +9,9 @@ description = "Windows DJI Studio CLI and MCP server for native drafting, export
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+level = ["numpy>=1.26"]  # effects.reframe.level and analyze --level
+
 [project.scripts]
 dji-studio-mcp = "dji_studio_cli.mcp_server:main"
 dji-studio = "dji_studio_cli.cli:main"

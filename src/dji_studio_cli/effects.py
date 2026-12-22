@@ -22,12 +22,12 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import analysis, ffstage, media
+from . import analysis, ffstage, level as level_stage, media
 from .errors import CliError, EXIT_INPUT, EXIT_VALIDATION
 from .ffstage import ENCODERS, check_keys as _keys, number as _num, spec_error as _error
 
 EFFECT_KEYS = {"reframe", "stabilize", "crop", "scale", "denoise", "grade", "lut", "sharpen", "video", "timeout"}
-REFRAME_KEYS = {"yaw", "pitch", "roll", "h_fov", "width", "height", "keyframes", "update_hz"}
+REFRAME_KEYS = {"yaw", "pitch", "roll", "h_fov", "width", "height", "keyframes", "update_hz", "level"}
 KEYFRAME_KEYS = {"t", "yaw", "pitch", "roll", "h_fov"}
 GRADE_KEYS = {"exposure_ev", "contrast", "saturation", "gamma", "temperature_k", "vibrance"}
 VIDEO_KEYS = {"encoder", "quality"}
@@ -72,6 +72,9 @@ def normalize(where: str, defaults: dict, override: dict, base: Path) -> dict:
                                "roll": _num(f"{k}.roll", frame.get("roll"), -180, 180, r["roll"]),
                                "h_fov": _num(f"{k}.h_fov", frame.get("h_fov"), 10, 170, r["h_fov"])})
             r["keyframes"] = points
+        level = level_stage.normalize(f"{w}.reframe.level", reframe.get("level"))
+        if level:
+            r["level"] = level  # absent otherwise: hashes of earlier specs stay valid
         result["reframe"] = r
     stabilize = merged.get("stabilize")
     if stabilize is not None and stabilize is not False:
@@ -172,8 +175,21 @@ def _view_at(points: list[dict], t: float) -> dict:
     return {key: a[key] + (b[key] - a[key]) * u for key in ("yaw", "pitch", "roll", "h_fov")}
 
 
-def keyframe_commands(reframe: dict, duration: float, fps: float) -> str:
+def _scene_view(reframe: dict, t: float) -> dict:
+    return _view_at(reframe["keyframes"], t) if reframe["keyframes"] else reframe
+
+
+def _aim(reframe: dict, view: dict, t: float, correction) -> list[list[float]]:
+    """Orientation of ``view`` in the panorama at ``t``."""
+    orientation = _rotation(view["yaw"], view["pitch"], view["roll"])
+    return _mul(correction(t), orientation) if correction else orientation
+
+
+def keyframe_commands(reframe: dict, duration: float, fps: float, correction=None) -> str:
     """sendcmd lines that move the v360 view between keyframes, once per frame.
+
+    ``correction(t)`` is the rotation from the levelled scene to the panorama
+    (see :mod:`level`); keyframes are then directions in the scene.
 
     v360 applies a yaw/pitch/roll command as a rotation relative to the current
     view (right-multiplied), while field-of-view commands are absolute. So each
@@ -181,23 +197,27 @@ def keyframe_commands(reframe: dict, duration: float, fps: float) -> str:
     one, decomposed into yaw/pitch/roll, plus the absolute fields of view. The
     filter starts at the view of t=0 (see :func:`graph`).
     """
-    points = reframe["keyframes"]
     # Each command rebuilds v360's whole remap table (~0.1 s at 4K), so only
     # parameters that changed are sent, at most ``update_hz`` times a second.
     rate = min(fps, reframe.get("update_hz") or fps)
     lines = []
-    current = _view_at(points, 0.0)
-    orientation = _rotation(current["yaw"], current["pitch"], current["roll"])
+    ranges = reframe["level"]["ranges"] if correction else None
+    clock = lambda t: level_stage.hold(ranges, t, 0.5 / fps)
+    # A levelled view never rests completely: a quarter of a pixel is not worth a rebuild.
+    least = reframe["h_fov"] / reframe["width"] / 4 if correction else 1e-6
+    current = _scene_view(reframe, clock(0.0))
+    orientation = _aim(reframe, current, clock(0.0), correction)
     fov = current["h_fov"]
     for n in range(1, int(math.ceil(duration * rate)) + 1):
         t = n / rate
-        view = _view_at(points, t)
-        target = _rotation(view["yaw"], view["pitch"], view["roll"])
+        view = _scene_view(reframe, clock(t))
+        target = _aim(reframe, view, clock(t), correction)
         inverse = [list(row) for row in zip(*orientation)]
         deltas = dict(zip(("yaw", "pitch", "roll"), _angles(_mul(inverse, target))))
-        commands = [f"[enter] v360@view {key} {value:.6f}" for key, value in deltas.items() if abs(value) > 1e-6]
-        if commands:
-            orientation = target
+        sent = {key: value if abs(value) > least else 0.0 for key, value in deltas.items()}
+        commands = [f"[enter] v360@view {key} {value:.6f}" for key, value in sent.items() if value]
+        if commands:  # what was left out is still missing next time, so it never adds up
+            orientation = _mul(orientation, _rotation(**sent)) if correction else target
         if abs(view["h_fov"] - fov) > 1e-6:
             fov = view["h_fov"]
             # h_fov + v_fov rather than a single d_fov: d_fov sent in the same
@@ -220,16 +240,19 @@ def _lutyuv(grade: dict) -> str | None:
     return f"lutyuv=y='{y}':u='{c}':v='{c}'"
 
 
-def graph(params: dict, stab_pass: int | None = None) -> str:
+def graph(params: dict, stab_pass: int | None = None, correction=None) -> str:
     """The -vf chain. ``stab_pass`` 1 ends at vidstabdetect (analysis pass)."""
     chain = []
     r = params["reframe"]
     if r:
-        view = _view_at(r["keyframes"], 0.0) if r["keyframes"] else r  # keyframes start from their t=0 view
+        start = level_stage.hold(r["level"]["ranges"], 0.0) if correction else 0.0
+        view = dict(_scene_view(r, start))  # keyframes start from their t=0 view
+        if correction:
+            view.update(zip(("yaw", "pitch", "roll"), _angles(_aim(r, view, start, correction))))
         chain.append(f"v360@view=input=e:output=flat:yaw={view['yaw']:g}:pitch={view['pitch']:g}:roll={view['roll']:g}"
                      f":h_fov={view['h_fov']:g}:v_fov={v_fov(view['h_fov'], r['width'], r['height']):.4f}"
                      f":w={r['width']}:h={r['height']}:interp=cubic")
-        if r["keyframes"]:
+        if r["keyframes"] or correction:
             chain.insert(0, "sendcmd=f=view.cmd")
     s = params["stabilize"]
     if s:
@@ -295,18 +318,34 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
         warnings.append("stabilize (vidstab) works in 8 bits: the stabilised video is 8-bit precision")
     encoder = ffstage.pick_encoder(params["video"]["encoder"])
     timeout = params["timeout"]
+    correction = None
+    if params["reframe"] and params["reframe"].get("level"):
+        options = params["reframe"]["level"]
+        track = level_stage.measure(source, timeout)
+        levelled = level_stage.summary(track, options["ranges"])
+        levelled.pop("samples")
+        if options["horizon"] and not levelled["horizon_reliable"]:
+            raise CliError(EXIT_VALIDATION, "level_no_vertical",
+                           f"no dependable vertical in {source.name} (uncertain by "
+                           f"{levelled['vertical_uncertainty_deg']:g} degrees): too few upright things in view. "
+                           "Set reframe.level.horizon to false, or limit reframe.level.ranges")
+        if len(levelled["section_starts"]) > 1:
+            warnings.append("the scene changes at " + ", ".join(f"{t:g}s" for t in levelled["section_starts"][1:])
+                            + "; straight ahead starts anew there")
+        matrices = level_stage.corrections(track, options["horizon"], options["heading"])
+        correction = lambda t: level_stage.correction_at(track, matrices, t)
     with ffstage.partial_file(output) as temp, tempfile.TemporaryDirectory() as work:
         if params["lut"]:
             shutil.copyfile(params["lut"]["path"], Path(work) / "grade.cube")
-        if params["reframe"] and params["reframe"]["keyframes"]:
+        if params["reframe"] and (params["reframe"]["keyframes"] or correction):
             (Path(work) / "view.cmd").write_text(
-                keyframe_commands(params["reframe"], info["duration"], info["fps"] or 30.0), encoding="utf-8")
+                keyframe_commands(params["reframe"], info["duration"], info["fps"] or 30.0, correction), encoding="utf-8")
         # Hardware decoding when a GPU decoder exists (filters still run on the CPU).
-        base = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-v", "error", "-hwaccel", "auto", "-i", str(source)]
+        base = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-v", "error", *ffstage.hwaccel_args(str(source)), "-i", str(source)]
         if params["stabilize"]:
-            _run(base + ["-map", "0:v:0", "-vf", graph(params, stab_pass=1), "-f", "null", "-"],
+            _run(base + ["-map", "0:v:0", "-vf", graph(params, 1, correction), "-f", "null", "-"],
                  work, timeout, "stabilisation analysis")
-        _run(base + ["-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-vf", graph(params),
+        _run(base + ["-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-vf", graph(params, correction=correction),
                      *ffstage.encoder_args(encoder, params["video"]["quality"]), "-c:a", "copy",
                      "-movflags", "+faststart", "-f", "mp4", str(temp)], work, timeout, "effects render")
         out = analysis.describe(temp)
@@ -327,5 +366,6 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
     return {"ok": True, "sha256": digest, "size": out["size"], "duration": out["duration"], "video_frames": frames,
             "source_frames": source_frames, "width": out["width"], "height": out["height"], "fps": out["fps"],
             "video_codec": out["video_codec"], "pix_fmt": out["pix_fmt"], "encoder": encoder,
-            "filter_chain": graph(params), "warnings": warnings,
+            "filter_chain": graph(params, correction=correction), "warnings": warnings,
+            **({"level": levelled} if correction else {}),
             "elapsed_ms": round((time.monotonic() - started) * 1000)}

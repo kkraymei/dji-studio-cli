@@ -64,6 +64,27 @@ def run(command: list[str], timeout: float, what: str, *, timeout_code: str, fai
     return completed.stderr or ""
 
 
+@functools.lru_cache(maxsize=64)
+def hwaccel_args(source: str) -> tuple[str, ...]:
+    """Hardware decoding options that really decode ``source``; none if nothing does.
+
+    ``-hwaccel auto`` crashes ffmpeg 9.1 on 7680x3840 HEVC here (it picks a
+    decoder that cannot do that size), so a few frames are tried first. d3d11va
+    is no substitute: it takes the integrated GPU, and NVENC then finds no device.
+    """
+    ffmpeg = media.find_tool("ffmpeg")
+    for name in ("auto", "cuda") if ffmpeg else ():
+        try:
+            result = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-hwaccel", name, "-i", source,
+                                     "-map", "0:v:0", "-frames:v", "3", "-f", "null", "-"],
+                                    capture_output=True, timeout=60, creationflags=_NO_WINDOW)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0:
+            return ("-hwaccel", name)
+    return ()
+
+
 @functools.lru_cache(maxsize=None)
 def encoder_works(name: str) -> bool:
     ffmpeg = media.find_tool("ffmpeg")
