@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -181,6 +182,39 @@ def _proj_files(folder: Path, attempts: int = 6) -> list[Path]:
     return []
 
 
+def _settled(document: dict) -> dict:
+    """The draft as Studio rewrites it the first time it is reopened.
+
+    A freshly created draft lacks some default parameters, and its
+    ``speed_src_length`` is uninitialised memory. Studio fills both in on the
+    first reopen without any user edit, which must not look like a changed
+    draft. Clips that already carry ``fov_changed`` are left exactly as saved.
+    """
+    def missing(params: list, defaults: list[tuple]) -> list[dict]:
+        names = {item.get("name") for item in params}
+        return [{"name": name, "value": value, "value_type": kind} for name, value, kind in defaults if name not in names]
+
+    document = copy.deepcopy(document)
+    for tractor in (document.get("video") or {}).get("tractor") or []:
+        for clip in tractor.get("fragments") or []:
+            if "fov_changed" in clip or not isinstance(clip.get("para"), list):
+                continue
+            clip["fov_changed"] = False
+            if "speed_src_length" in clip and clip.get("speed") == 1:
+                clip["speed_src_length"] = 0
+            params = clip["para"]
+            at = next((i for i, item in enumerate(params) if item.get("name") == "keep_size"), len(params))
+            params[at:at] = missing(params, [("rotate", 0, 2), ("scale", "1,1", 4), ("translate", "0,0", 4),
+                                             ("output_colorspace", 0, 1)])
+            for item in clip.get("filters") or []:
+                params = item.get("para") or []
+                if any(str(param.get("name")).startswith("panorama.") for param in params):
+                    params += missing(params, [
+                        ("panorama_cus_preview_params_1", '{"distortion":1,"fov":60,"hDegree":0,"rotationZ":0,"vDegree":0}', 4),
+                        ("panorama_cus_preview_actived_pos_1", -1, 1)])
+    return document
+
+
 def read_draft(identifier: str | Path | None) -> DraftInfo:
     if identifier is None:
         active = active_draft_ids()
@@ -253,7 +287,7 @@ def read_draft(identifier: str | Path | None) -> DraftInfo:
     if draft_id is None:
         # A project outside Studio's registry can still be inspected in unit tests.
         draft_id = -1
-    canonical_source = {key: value for key, value in document.items() if key != "rangeCompose"}
+    canonical_source = _settled({key: value for key, value in document.items() if key != "rangeCompose"})
     source_fingerprint = hashlib.sha256(
         json.dumps(canonical_source, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()

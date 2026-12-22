@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from collections import Counter
 from pathlib import Path
 
 from . import PANORAMA_8K, PANORAMA_PRESETS, studio
@@ -11,7 +12,7 @@ from .models import DraftInfo, JobSpec, NativeTask
 from .windows import (
     WindowRect, activate_window, click, drag_slow, find_dji_window, paste_text,
     pixel_rgb, press, repeat_key, wait_until, window_process_path, import_dialog, list_visible_windows, submit_import_dialog,
-    defer_studio_update, wheel, move, set_input_target, input_desktop_available,
+    defer_studio_update, native_dialog, wheel, move, set_input_target, input_desktop_available,
     message_mode, studio_windows_by_desktop, current_desktop_name, window_pixels,
 )
 
@@ -79,6 +80,38 @@ def _draft_card_index(draft_id: int) -> int:
     return ids.index(draft_id)
 
 
+def _near(color: tuple[int, int, int], target: tuple[int, int, int], tolerance: int = 4) -> bool:
+    return all(abs(a - b) <= tolerance for a, b in zip(color, target))
+
+
+class _StudioWatch:
+    """Notices that Studio is gone while its queue row still says "encoding".
+
+    Nobody updates the row until Studio runs again, so waiting would only end at
+    the timeout. A growing output file counts as life even without a window.
+    The error counts as a timeout, so the job stays open for --resume.
+    """
+
+    def __init__(self, staging: Path, grace: float = 12.0):
+        self.staging, self.grace = staging, grace
+        self.alive_at = time.monotonic()
+        self.checked_at = 0.0
+        self.size = -1
+
+    def check(self, row: dict | None) -> None:
+        now = time.monotonic()
+        if now - self.checked_at < 2.0:
+            return
+        self.checked_at = now
+        size = self.staging.stat().st_size if self.staging.exists() else -1
+        if size != self.size or find_dji_window() or studio_windows_by_desktop():
+            self.alive_at, self.size = now, size
+        elif now - self.alive_at > self.grace:
+            raise CliError(EXIT_TIMEOUT, "studio_exited",
+                           "DJI Studio stopped running before the export finished; rerun with --resume",
+                           staging_path=str(self.staging), native_row=row)
+
+
 class StudioGuiBackend:
     name = "dji-studio-gui"
 
@@ -118,7 +151,7 @@ class StudioGuiBackend:
             raise CliError(EXIT_UNSUPPORTED, "focus_lost",
                            "Windows did not give DJI Studio the foreground; no input was sent. Click the Studio window once and retry.")
 
-    def __init__(self, install: dict | None = None, launch_timeout: float = 45.0):
+    def __init__(self, install: dict | None = None, launch_timeout: float = 90.0):
         self.install = install or studio.find_install()
         self.launch_timeout = launch_timeout
         if not self.install.get("supported"):
@@ -156,6 +189,119 @@ class StudioGuiBackend:
         if not wait_until(lambda: not self._dialog_open(rect), timeout=3.0, interval=0.1):
             raise CliError(EXIT_EXPORT, "dialog_stuck", "A previous export settings dialog could not be closed")
 
+    # Studio draws its own dialogs inside the main window, so they are found by
+    # what they look like: the whole window dims behind a centred panel.
+
+    def _backdrop(self, hwnd: int) -> str:
+        """"clear", "dim" (a dialog or loading mask is up) or "blank" (nothing painted yet)."""
+        rect = self._refresh_rect(hwnd)
+        # The window's left margin is RGB(31,32,33) on both the home screen and the editor, 13 when dimmed.
+        margin = window_pixels(hwnd, [rect.point(0.01, y) for y in (0.4, 0.5, 0.6)])
+        if any(sum(color) == 0 for color in margin):
+            return "blank"
+        return "dim" if all(sum(color) < 66 for color in margin) else "clear"
+
+    def _dismiss_point(self, hwnd: int) -> tuple[int, int] | None:
+        """Where to click to decline the dialog on screen, or None if it is not recognised.
+
+        Only the title bar's X or the grey (negative) button is used: the
+        coloured button can act, e.g. delete a draft in the recovery prompt. It
+        is pressed only when a narrow message panel offers nothing else.
+        """
+        rect = self._refresh_rect(hwnd)
+        step = 10
+        xs = range(rect.left + rect.width // 5, rect.right - rect.width // 5, step)
+        ys = range(rect.top + rect.height // 20, rect.bottom - rect.height // 20, step)
+        points = [(x, y) for y in ys for x in xs]
+        colors = dict(zip(points, window_pixels(hwnd, points)))
+        panel = [point for point, color in colors.items() if _near(color, (47, 48, 50))]
+        rows = Counter(y for _, y in panel)
+        columns = Counter(x for x, _ in panel)
+        rows = [y for y, count in rows.items() if count >= 20]
+        columns = [x for x, count in columns.items() if count >= 5]
+        if not rows or not columns:
+            return None
+        left, right, top, bottom = min(columns), max(columns), min(rows), max(rows)
+        close = (right - 52, top + 48)
+        cross = [(close[0] + dx, close[1] + dy) for dx in range(-16, 17, 2) for dy in range(-16, 17, 2)]
+        if sum(sum(color) > 250 for color in window_pixels(hwnd, cross)) >= 10:  # thin light strokes on the panel
+            return close
+
+        def button(fill: tuple[int, int, int]) -> tuple[int, int] | None:
+            hits = [(x, y) for (x, y), color in colors.items()
+                    if left <= x <= right and top <= y <= bottom and _near(color, fill)]
+            edge = min(hits, default=(0, 0))[0]
+            hits = [(x, y) for x, y in hits if x <= edge + 220]  # leftmost button, 88 logical px wide
+            if len(hits) < 20:
+                return None
+            return tuple((min(v) + max(v)) // 2 for v in zip(*hits))
+
+        grey = button((104, 105, 109))
+        if grey:
+            return grey
+        return button((242, 36, 67)) if right - left < 700 else None
+
+    def _clear_dialogs(self, hwnd: int, timeout: float = 30.0) -> int:
+        """Decline every dialog in front of Studio; stop with a clear error on an unknown one."""
+        def blocked(**details) -> CliError:
+            return CliError(EXIT_EXPORT, "studio_dialog_blocking",
+                            "DJI Studio is showing a dialog this tool does not recognise; nothing was clicked. "
+                            "Answer it once in Studio, then retry.", **details)
+
+        for closed in range(6):
+            defer_studio_update(hwnd)
+            native = native_dialog(hwnd)
+            if native:
+                raise blocked(**native)
+            if self._backdrop(hwnd) != "dim":
+                return closed
+            # A dialog fading in, or a loading mask, has nothing to click yet.
+            point = wait_until(lambda: self._backdrop(hwnd) != "dim" or self._dismiss_point(hwnd), timeout, 0.4)
+            if point is True:
+                continue
+            if not point:
+                raise blocked()
+            self._activate(hwnd)
+            click(*point)
+            wait_until(lambda: self._backdrop(hwnd) != "dim", 2.0, 0.2)
+        raise blocked()
+
+    def _start_clean(self, hwnd: int) -> list[int]:
+        """After launching Studio: answer its startup dialogs; return the drafts it has open."""
+        wait_until(lambda: self._backdrop(hwnd) != "blank", 10.0, 0.3)
+        self._clear_dialogs(hwnd)
+        # After a crash the old session's draft list stays on disk until the
+        # recovery prompt is declined; a Studio just started has none open.
+        wait_until(lambda: not studio.active_draft_ids(), 6.0, 0.3)
+        return studio.active_draft_ids()
+
+    def _mark_region(self, draft: DraftInfo, keys, accept, timeout: float) -> DraftInfo | None:
+        """Press the mark-in/mark-out keys and wait until Studio saved the region.
+
+        A dialog opening late swallows the keys, so it is declined and they are sent again.
+        """
+        found = find_dji_window()
+        if not found:
+            raise CliError(EXIT_UNSUPPORTED, "studio_window_lost", "Studio window is unavailable")
+        hwnd = found[0]
+
+        def saved() -> DraftInfo | None:
+            try:
+                current = studio.read_draft(draft.root)
+            except CliError:
+                # Studio may briefly replace its autosave file under a new UUID.
+                return None
+            return current if accept(current) else None
+
+        for _ in range(3):
+            self._clear_dialogs(hwnd)
+            self._activate(hwnd)
+            keys()
+            result = wait_until(lambda: saved() or (self._backdrop(hwnd) == "dim" and "covered"), timeout, 0.45)
+            if result != "covered":
+                return result or None
+        return None
+
     def ensure_draft_open(self, draft: DraftInfo, timeout: float = 45.0) -> tuple[int, WindowRect]:
         found = find_dji_window()
         launched = False
@@ -172,8 +318,11 @@ class StudioGuiBackend:
         if process_path and Path(process_path).resolve() != Path(self.install["worker"]).resolve():
             raise CliError(EXIT_UNSUPPORTED, "unexpected_studio_process", f"Running Studio is {process_path}; expected {self.install['worker']}")
         self._activate(hwnd)
-
-        active = studio.active_draft_ids()
+        if launched:
+            active = self._start_clean(hwnd)
+        else:
+            self._clear_dialogs(hwnd)
+            active = studio.active_draft_ids()
         if active and active != [draft.draft_id]:
             # With several open tabs Studio exports whichever one is in front,
             # so only a single open tab that is the target is safe.
@@ -196,6 +345,7 @@ class StudioGuiBackend:
                                f"Studio opened draft(s) {opened} instead of {draft.draft_id}; nothing was exported. Close it in Studio and retry.",
                                expected=draft.draft_id, opened=opened, card_index=index)
             time.sleep(1.5)
+            self._clear_dialogs(hwnd)
         rect = self._refresh_rect(hwnd)
         self._activate(hwnd)
         return hwnd, rect
@@ -219,21 +369,25 @@ class StudioGuiBackend:
         remaining, pause = _gui_budget(deadline)
         remaining(1)
         found = find_dji_window()
-        if not found:
+        launched = not found
+        if launched:
             self._launch_worker()
-            found = wait_until(find_dji_window, timeout=remaining(45), interval=0.35)
+            found = wait_until(find_dji_window, timeout=remaining(90), interval=0.35)
             if not found:
                 raise CliError(EXIT_UNSUPPORTED, "studio_window_timeout", "DJI Studio did not expose a window after launch")
             pause(4.5)
         hwnd, rect = found
         self._activate(hwnd)
-        active = studio.active_draft_ids()
+        if launched:
+            active = self._start_clean(hwnd)
+        else:
+            self._clear_dialogs(hwnd)
+            active = studio.active_draft_ids()
         if active:
             raise CliError(
                 EXIT_UNSUPPORTED, "another_draft_active",
                 f"Creating a draft requires Studio's home screen; close active draft(s) {active} first.",
             )
-        defer_studio_update(hwnd)
         self._activate(hwnd)
         existing_ids = {int(row["id"]) for row in studio.discover_drafts()}
         rect = self._refresh_rect(hwnd)
@@ -380,29 +534,19 @@ class StudioGuiBackend:
             return current
         if current.timeline_ticks <= 0:
             raise CliError(EXIT_INPUT, "timeline_empty", "Draft timeline has no clips")
-        hwnd, rect = find_dji_window() or (None, None)
-        if not hwnd:
-            raise CliError(EXIT_UNSUPPORTED, "studio_window_lost", "Studio window is unavailable")
-        self._activate(hwnd)
-        rect = self._refresh_rect(hwnd)
-        # Home is exact; clicking the 00:00 ruler can quantize two frames to
-        # the right. A fresh native draft has a disabled range at frame zero.
-        press("home")
-        pause(0.8)
-        press("i")
-        pause(0.6)
 
-        def complete() -> DraftInfo | None:
-            try:
-                updated = studio.read_draft(draft.root)
-            except CliError:
-                return None
-            # A shortened range must never be reported as a full export.
-            if updated.range_enabled and updated.range_in == 0 and updated.range_out == updated.timeline_ticks and updated.range_out > updated.range_in:
-                return updated
-            return None
+        def keys() -> None:
+            # Home is exact; clicking the 00:00 ruler can quantize two frames to
+            # the right. A fresh native draft has a disabled range at frame zero.
+            press("home")
+            pause(0.8)
+            press("i")
+            pause(0.6)
 
-        updated = wait_until(complete, timeout=remaining(24), interval=0.5)
+        # A shortened range must never be reported as a full export.
+        updated = self._mark_region(
+            draft, keys, lambda now: now.range_enabled and now.range_in == 0
+            and now.range_out == now.timeline_ticks and now.range_out > now.range_in, remaining(24))
         if not updated:
             latest = studio.read_draft(draft.root)
             raise CliError(
@@ -425,28 +569,20 @@ class StudioGuiBackend:
         start_frame, end_frame = start_tick // 1000, end_tick // 1000
         # I / O are Studio's native mark-in and mark-out shortcuts. The project
         # timeline advances one frame per Right key at its 30 fps project rate.
-        press("home")
-        time.sleep(0.25)
-        repeat_key("right", start_frame)
-        press("i")
-        time.sleep(0.18)
-        press("o")
-        time.sleep(0.18)
-        repeat_key("right", end_frame - start_frame)
-        press("o")
-        time.sleep(0.35)
+        def keys() -> None:
+            press("home")
+            time.sleep(0.25)
+            repeat_key("right", start_frame)
+            press("i")
+            time.sleep(0.18)
+            press("o")
+            time.sleep(0.18)
+            repeat_key("right", end_frame - start_frame)
+            press("o")
+            time.sleep(0.35)
 
-        def matches() -> DraftInfo | None:
-            try:
-                current = studio.read_draft(draft.root)
-            except CliError:
-                # Studio may briefly replace its autosave file under a new UUID.
-                return None
-            if current.range_enabled and current.range_in == start_tick and current.range_out == end_tick:
-                return current
-            return None
-
-        updated = wait_until(matches, timeout=22.0, interval=0.45)
+        updated = self._mark_region(
+            draft, keys, lambda now: now.range_enabled and now.range_in == start_tick and now.range_out == end_tick, 22.0)
         if not updated:
             current = studio.read_draft(draft.root)
             raise CliError(
@@ -505,10 +641,12 @@ class StudioGuiBackend:
         self._activate(hwnd)
         rect = self._refresh_rect(hwnd)
         self._cancel_open_dialog(rect)
+        self._clear_dialogs(hwnd)
         self._click(rect, 3170, 100)  # 导出
         if not wait_until(lambda: self._dialog_open(rect), timeout=4.0, interval=0.12):
             # Focus loss is the common cause after another desktop app changed
             # foreground state. Re-activate and retry the single idempotent click.
+            self._clear_dialogs(hwnd)
             self._activate(hwnd)
             self._click(rect, 3170, 100)
             if not wait_until(lambda: self._dialog_open(rect), timeout=4.0, interval=0.12):
@@ -542,10 +680,17 @@ class StudioGuiBackend:
 
         row: dict | None = None
         observed_states: list[int] = []
+        watch = _StudioWatch(staging)
+        submitted = time.monotonic()
         while time.monotonic() < deadline:
             rows = studio.compose_rows_for_output(staging)
             row = next((item for item in reversed(rows) if int(item["id"]) > before_id), None)
             if row is None:
+                watch.check(None)
+                if time.monotonic() - submitted > 15.0 and self._backdrop(hwnd) == "dim":
+                    # For example a low-disk warning: Studio has not queued anything.
+                    raise CliError(EXIT_EXPORT, "export_not_submitted",
+                                   "DJI Studio did not queue the export; a dialog is still open in front of it")
                 time.sleep(0.22)
                 continue
             state = int(row["state"])
@@ -555,6 +700,7 @@ class StudioGuiBackend:
                 return NativeTask(**{**studio.compose_task(row).__dict__, "details": {**row, "observed_states": observed_states}})
             if state not in (0, 1):
                 raise CliError(EXIT_EXPORT, "native_export_failed", f"Studio reported export state {state}", native_state=state, row=row)
+            watch.check(row)
             time.sleep(0.2)
 
         raise CliError(
@@ -578,6 +724,8 @@ class StudioGuiBackend:
         observed: list[int] = []
         original = spec.metadata.get("native_row") or {}
         rows: list[dict] = []
+        watch = _StudioWatch(staging)
+        idle_since = None
         while time.monotonic() < deadline:
             rows = studio.compose_rows_for_output(staging)
             if original.get("id") is not None:
@@ -594,6 +742,17 @@ class StudioGuiBackend:
                     return task
                 if state not in (0, 1):
                     raise CliError(EXIT_EXPORT, "native_export_failed", f"Original Studio task reported state {state}", native_state=state, row=row)
+                watch.check(row)
+                # A restarted Studio puts an interrupted task back to "waiting"
+                # and leaves it there until the next export is submitted.
+                if state == 0 and not studio.query_database("SELECT id FROM composeList WHERE state=1"):
+                    idle_since = idle_since or time.monotonic()
+                    if time.monotonic() - idle_since > 30.0:
+                        raise CliError(EXIT_TIMEOUT, "native_queue_idle",
+                                       "Studio's export queue is not running; the task will not finish by itself",
+                                       staging_path=str(staging), native_row=row)
+                else:
+                    idle_since = None
             elif original.get("id") is None and not staging.exists() and time.monotonic() - started > orphan_grace:
                 return None
             time.sleep(0.25)

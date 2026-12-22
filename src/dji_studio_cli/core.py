@@ -452,6 +452,19 @@ def _publish_no_overwrite(staging: Path, final: Path) -> None:
         raise CliError(EXIT_EXPORT, "publish_failed", f"Could not publish verified export without overwrite: {exc}")
 
 
+def _set_aside(staging: Path) -> None:
+    """Keep an interrupted export's unusable output under another name."""
+    if not staging.exists():
+        return
+    number = 1
+    while (aside := staging.with_name(f"{staging.stem}.interrupted-{number}{staging.suffix}")).exists():
+        number += 1
+    try:
+        os.rename(staging, aside)
+    except OSError as exc:
+        raise CliError(EXIT_INPUT, "staging_locked", f"Cannot move the interrupted export aside: {exc}") from exc
+
+
 def execute_job(
     spec: JobSpec,
     backend,
@@ -539,9 +552,20 @@ def execute_job(
 
         waiter = getattr(backend, "wait_existing", None)
         if waiter:
+            abandoned = False
             try:
-                task = waiter(spec, deadline)
-                reconciled = task is not None
+                try:
+                    task = waiter(spec, deadline)
+                    reconciled = task is not None
+                except CliError as exc:
+                    if exc.error_code not in {"studio_exited", "native_queue_idle"}:
+                        raise
+                    # Studio crashed or was closed, and only a new submission
+                    # restarts its queue. It is first in, first out: the old task
+                    # ends before the new one starts writing the same path, and
+                    # only the new task's row is accepted below.
+                    _set_aside(staging)
+                    abandoned = True
             except CliError as exc:
                 current = ledger.get(spec.job_id) or previous
                 native = current.get("native_row")
@@ -590,7 +614,7 @@ def execute_job(
                     "updated_at": utc_now(),
                 })
                 previous = ledger.get(spec.job_id) or previous
-            elif recovery_status == "running":
+            elif recovery_status == "running" and not abandoned:
                 if expected_row is not None:
                     error = CliError(
                         EXIT_INPUT,

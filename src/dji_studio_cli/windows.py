@@ -145,6 +145,28 @@ def defer_studio_update(owner: int) -> None:
                 time.sleep(0.6)
 
 
+def native_dialog(owner: int) -> dict | None:
+    """An unexpected standard dialog (message box) of this Studio process, with its text."""
+    pid = window_pid(owner)
+    for hwnd, process, title, cls, _ in list_visible_windows():
+        # The file pickers are driven by the caller; the update prompt has its own handler.
+        if process != pid or cls != "#32770" or title in {"软件更新", "打开", "Open", "选择文件夹", "Select Folder"}:
+            continue
+        texts: list[str] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def collect(child, _):
+            buf = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(child, buf, len(buf))
+            if buf.value:
+                texts.append(buf.value)
+            return True
+
+        user32.EnumChildWindows(hwnd, collect, 0)
+        return {"title": title, "text": " | ".join(texts)[:500]}
+    return None
+
+
 def import_dialog(owner: int, *, folder=False) -> tuple[int, WindowRect] | None:
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(owner, ctypes.byref(pid))
