@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -18,7 +19,7 @@ from .errors import (
 )
 from .models import JobResult, JobSpec
 from . import headless, media, studio
-from .windows import close_window, desktop_report, find_dji_window, studio_windows_by_desktop, window_process_path
+from .windows import close_window, desktop_report, find_dji_window, keep_awake, studio_windows_by_desktop, window_process_path
 
 
 FORBID_GUI_ENV = "DJI_CLI_FORBID_GUI"
@@ -144,8 +145,9 @@ def cmd_doctor(args) -> int:
                 "manifest batch across drafts",
                 "--resume after a timeout, and after Studio was killed while encoding",
                 "crash-recovery and missing-proxy dialogs (declined automatically)",
+                "locked desktop with the display off (export and create-draft)",
             ],
-            "unverified": ["locked desktop", "a real update prompt (only a simulated one was dismissed)",
+            "unverified": ["a real update prompt (only a simulated one was dismissed)",
                            "first-use tutorials (reported as studio_dialog_blocking if not recognised)"],
         },
         "drafts": drafts,
@@ -691,6 +693,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"error [{error.error_code}]: {error.message}", file=sys.stderr)
         return error.exit_code
+    with keep_awake() if args.command in GUI_COMMANDS | {"analyze"} else contextlib.nullcontext():
+        return _run(args, raw_argv)
+
+
+def _run(args, raw_argv: list[str]) -> int:
     if getattr(args, "headless", False) and not headless.is_child():
         from . import workflow  # workflow imports cli
         if args.command == "apply" and not workflow.apply_needs_hidden_desktop(args.spec):

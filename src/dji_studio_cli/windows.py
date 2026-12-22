@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import time
@@ -51,6 +52,8 @@ kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
 kernel32.GlobalLock.restype = ctypes.c_void_p
 kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+kernel32.SetThreadExecutionState.restype = wintypes.DWORD
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
@@ -308,6 +311,21 @@ def window_pid(hwnd: int) -> int:
 def foreground_pid() -> int:
     fg = user32.GetForegroundWindow()
     return window_pid(fg) if fg else 0
+
+
+@contextlib.contextmanager
+def keep_awake():
+    """Stop Windows from sleeping when idle until the block ends.
+
+    Sleep freezes Studio and ffmpeg alike. The display may still turn off, and
+    the power button, the lid or a low battery still win. Windows drops the
+    request by itself if this process dies.
+    """
+    kernel32.SetThreadExecutionState(0x80000001)  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    try:
+        yield
+    finally:
+        kernel32.SetThreadExecutionState(0x80000000)
 
 
 def input_desktop_available() -> bool:
