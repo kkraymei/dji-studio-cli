@@ -37,6 +37,7 @@ HOLDER_DEG = 130              # the person holding the camera is behind this azi
 MIN_TRACK = 0.5               # correlation below which a frame no longer matches its reference
 NUMPY_HINT = "reframe.level and analyze --level need numpy: run '.venv\\Scripts\\python.exe -m pip install numpy'"
 MAX_UNCERTAIN = 3.0           # degrees; a vertical less certain than this is not used
+MIN_AGREEING = 0.17           # share of edges on the vertical: 0.23 and up in real footage, 0.13 at most in noise
 
 
 def normalize(where: str, value) -> dict | None:
@@ -304,17 +305,22 @@ class _Verticals:
     def solve(self, gradients, weight, third):
         """(unit up vector, its uncertainty in degrees).
 
-        Three interleaved thirds of the horizon are also solved alone. Where
-        the scene really has uprights they find the same vertical; elsewhere
-        they disagree. Half their largest difference is reported.
+        Solved again without each of three interleaved thirds of the horizon:
+        the largest difference between those answers is reported. A third is
+        not solved alone, since one with few uprights may prefer the slope of
+        a roof or a fence although the whole scene is clear. Where hardly more
+        edges agree on the answer than chance would have, there is no vertical.
         """
         np = self.np
-        parts = [third == n for n in range(3)]
-        if min(p.sum() for p in parts) < 100:
+        if min((third == n).sum() for n in range(3)) < 100:
             return None, 90.0
-        alone = [self._agree(gradients[p], weight[p]) for p in parts]
-        nearest = min(float(alone[a] @ alone[b]) for a, b in ((0, 1), (0, 2), (1, 2)))
-        return self._agree(gradients, weight), math.degrees(math.acos(max(-1.0, min(1.0, nearest)))) / 2
+        up = self._agree(gradients, weight)
+        off = (gradients @ up) / math.sin(math.radians(2))
+        if float((weight * np.exp(-0.5 * off * off)).sum() / weight.sum()) < MIN_AGREEING:
+            return up, 90.0
+        without = [self._agree(gradients[third != n], weight[third != n]) for n in range(3)]
+        nearest = min(float(without[a] @ without[b]) for a, b in ((0, 1), (0, 2), (1, 2)))
+        return up, math.degrees(math.acos(max(-1.0, min(1.0, nearest))))
 
 
 # --- measurement ------------------------------------------------------------------
