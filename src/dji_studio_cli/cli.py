@@ -19,7 +19,8 @@ from .errors import (
 )
 from .models import JobResult, JobSpec, last_json_object
 from . import headless, media, studio
-from .windows import close_window, desktop_report, find_dji_window, keep_awake, studio_windows_by_desktop, window_process_path
+from .windows import (STUDIO_LOCK, close_window, desktop_report, exclusive, find_dji_window, keep_awake,
+                      studio_windows_by_desktop, window_process_path)
 
 
 FORBID_GUI_ENV = "DJI_CLI_FORBID_GUI"
@@ -697,6 +698,23 @@ def _run(args, raw_argv: list[str]) -> int:
         if args.command == "apply" and not workflow.apply_needs_hidden_desktop(args.spec):
             return int(args.func(args))
         return headless.run_headless(raw_argv)
+    if getattr(args, "headless", False):
+        # Refuse here, before the cleanup below: it would close the Studio the
+        # other command is using. That command's own exports run without
+        # --headless, so they do not meet this lock.
+        with exclusive(STUDIO_LOCK) as free:
+            if not free:
+                return headless.refuse(raw_argv, studio_busy())
+            return _run_command(args)
+    return _run_command(args)
+
+
+def studio_busy() -> CliError:
+    return CliError(EXIT_UNSUPPORTED, "studio_busy",
+                    "Another dji-studio command is driving Studio; wait for it to finish, then run this again")
+
+
+def _run_command(args) -> int:
     code = int(args.func(args))
     if getattr(args, "headless", False) and headless.is_child() and code != EXIT_OK:
         # The user cannot see the hidden desktop: keep a picture of Studio's

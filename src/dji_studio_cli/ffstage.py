@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import os
+import re
 import subprocess
 import time
 from contextlib import contextmanager
@@ -83,6 +84,28 @@ def hwaccel_args(source: str) -> tuple[str, ...]:
         if result.returncode == 0:
             return ("-hwaccel", name)
     return ()
+
+
+@functools.lru_cache(maxsize=None)
+def vulkan_device() -> str | None:
+    """Index of the GPU for Vulkan filters, the discrete one if there is one; None without a GPU.
+
+    ffmpeg takes device 0 by itself, which is the slow integrated GPU here.
+    """
+    ffmpeg = media.find_tool("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        result = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-v", "verbose", "-init_hw_device", "vulkan=vk",
+                                 "-f", "lavfi", "-i", "nullsrc=s=16x16", "-frames:v", "1", "-f", "null", "-"],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                                creationflags=_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    found = re.findall(r"\]\s+(\d+): .*\((discrete|integrated)\)", result.stderr)
+    return next((index for kind in ("discrete", "integrated") for index, k in found if k == kind), None)
 
 
 @functools.lru_cache(maxsize=None)

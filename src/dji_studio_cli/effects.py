@@ -11,6 +11,10 @@ Fixed order (the spec only sets values):
 Everything stays at 10 bits. Files a filter must read (LUT, keyframe command
 list, stabilisation data) are put in a private temporary directory and named
 relatively, so Windows drive letters never need escaping inside the graph.
+
+The reframe view is rendered on the GPU (v360_vulkan) when there is one and on
+the CPU (v360) otherwise, or when the GPU fails. The CPU filter rebuilds its
+whole remap table for every change of view; the GPU has no table to rebuild.
 No window, mouse or clipboard is involved.
 """
 from __future__ import annotations
@@ -185,8 +189,26 @@ def _aim(reframe: dict, view: dict, t: float, correction) -> list[list[float]]:
     return _mul(correction(t), orientation) if correction else orientation
 
 
-def keyframe_commands(reframe: dict, duration: float, fps: float, correction=None) -> str:
-    """sendcmd lines that move the v360 view between keyframes, once per frame.
+def _color_tags(source: Path) -> str:
+    """The source's colour tags as setparams options, to put back after the GPU view (see :func:`graph`)."""
+    stream = next(s for s in media.probe(source)["streams"] if s.get("codec_type") == "video")
+    return ":".join(f"{option}={stream.get(key, 'unknown')}" for option, key in (
+        ("range", "color_range"), ("colorspace", "color_space"), ("color_primaries", "color_primaries"),
+        ("color_trc", "color_transfer")))
+
+
+def _gpu_view(reframe: dict, orientation, h_fov: float) -> dict[str, str]:
+    """v360_vulkan's options for a view.
+
+    It turns the other way round than v360 on every axis. Its options, and its
+    commands, are absolute; with rorder=rpy they name the same orientation.
+    """
+    return {**{key: f"{-angle:.6f}" for key, angle in zip(("yaw", "pitch", "roll"), _angles(orientation))},
+            "h_fov": f"{h_fov:.4f}", "v_fov": f"{v_fov(h_fov, reframe['width'], reframe['height']):.4f}"}
+
+
+def keyframe_commands(reframe: dict, duration: float, fps: float, correction=None, gpu: bool = False) -> str:
+    """sendcmd lines that move the view between keyframes, once per frame.
 
     ``correction(t)`` is the rotation from the levelled scene to the panorama
     (see :mod:`level`); keyframes are then directions in the scene.
@@ -195,9 +217,10 @@ def keyframe_commands(reframe: dict, duration: float, fps: float, correction=Non
     view (right-multiplied), while field-of-view commands are absolute. So each
     frame sends the relative rotation from the previous view to the interpolated
     one, decomposed into yaw/pitch/roll, plus the absolute fields of view. The
-    filter starts at the view of t=0 (see :func:`graph`).
+    filter starts at the view of t=0 (see :func:`graph`). v360_vulkan takes
+    absolute angles instead (``gpu``, see :func:`_gpu_view`).
     """
-    # Each command rebuilds v360's whole remap table (~0.1 s at 4K), so only
+    # On the CPU each command rebuilds v360's whole remap table (~0.1 s at 4K), so only
     # parameters that changed are sent, at most ``update_hz`` times a second.
     rate = min(fps, reframe.get("update_hz") or fps)
     lines = []
@@ -208,10 +231,18 @@ def keyframe_commands(reframe: dict, duration: float, fps: float, correction=Non
     current = _scene_view(reframe, clock(0.0))
     orientation = _aim(reframe, current, clock(0.0), correction)
     fov = current["h_fov"]
+    shown = _gpu_view(reframe, orientation, fov)
     for n in range(1, int(math.ceil(duration * rate)) + 1):
         t = n / rate
         view = _scene_view(reframe, clock(t))
         target = _aim(reframe, view, clock(t), correction)
+        if gpu:
+            wanted = _gpu_view(reframe, target, view["h_fov"])
+            commands = [f"[enter] v360_vulkan@view {key} {value}" for key, value in wanted.items() if value != shown[key]]
+            shown = wanted
+            if commands:
+                lines.append(f"{t - 0.5 / fps:.6f} " + ", ".join(commands) + ";")
+            continue
         inverse = [list(row) for row in zip(*orientation)]
         deltas = dict(zip(("yaw", "pitch", "roll"), _angles(_mul(inverse, target))))
         sent = {key: value if abs(value) > least else 0.0 for key, value in deltas.items()}
@@ -240,20 +271,36 @@ def _lutyuv(grade: dict) -> str | None:
     return f"lutyuv=y='{y}':u='{c}':v='{c}'"
 
 
-def graph(params: dict, stab_pass: int | None = None, correction=None) -> str:
-    """The -vf chain. ``stab_pass`` 1 ends at vidstabdetect (analysis pass)."""
+def graph(params: dict, stab_pass: int | None = None, correction=None,
+          gpu_tags: str | None = None) -> str:
+    """The -vf chain. ``stab_pass`` 1 ends at vidstabdetect (analysis pass).
+
+    ``gpu_tags`` renders the view with Vulkan; it holds the source's :func:`_color_tags`.
+    """
     chain = []
     r = params["reframe"]
     if r:
         start = level_stage.hold(r["level"]["ranges"], 0.0) if correction else 0.0
         view = dict(_scene_view(r, start))  # keyframes start from their t=0 view
-        if correction:
-            view.update(zip(("yaw", "pitch", "roll"), _angles(_aim(r, view, start, correction))))
-        chain.append(f"v360@view=input=e:output=flat:yaw={view['yaw']:g}:pitch={view['pitch']:g}:roll={view['roll']:g}"
-                     f":h_fov={view['h_fov']:g}:v_fov={v_fov(view['h_fov'], r['width'], r['height']):.4f}"
-                     f":w={r['width']}:h={r['height']}:interp=cubic")
-        if r["keyframes"] or correction:
-            chain.insert(0, "sendcmd=f=view.cmd")
+        moves = ["sendcmd=f=view.cmd"] if r["keyframes"] or correction else []
+        if gpu_tags is not None:
+            options = ":".join(f"{k}={v}" for k, v in _gpu_view(r, _aim(r, view, start, correction), view["h_fov"]).items())
+            # v360_vulkan only samples bilinearly, which loses up to 18% of the fine detail; on a panorama
+            # doubled with lanczos it keeps as much as v360's cubic. 16 bits avoid truncating 10 bits twice.
+            # libplacebo converts colours by their tags (or by a guess from the size): called full-range
+            # BT.709 on both sides and scaled as they are, all codes pass untouched, super-white included.
+            # sendcmd must come right before the view: anything between them that holds frames back
+            # (libplacebo does) lets the commands overtake the frames they belong to.
+            chain += ["setparams=range=pc:colorspace=bt709:color_primaries=bt709:color_trc=bt709", "format=p010le", "hwupload",
+                      "libplacebo=w=iw*2:h=ih*2:upscaler=lanczos:disable_linear=1:format=p016le", *moves,
+                      f"v360_vulkan@view=input=e:output=flat:rorder=rpy:{options}:w={r['width']}:h={r['height']}",
+                      "hwdownload", "format=p016le", f"setparams={gpu_tags}", "format=yuv420p10le"]
+        else:
+            if correction:
+                view.update(zip(("yaw", "pitch", "roll"), _angles(_aim(r, view, start, correction))))
+            chain += [*moves, f"v360@view=input=e:output=flat:yaw={view['yaw']:g}:pitch={view['pitch']:g}:roll={view['roll']:g}"
+                      f":h_fov={view['h_fov']:g}:v_fov={v_fov(view['h_fov'], r['width'], r['height']):.4f}"
+                      f":w={r['width']}:h={r['height']}:interp=cubic"]
     s = params["stabilize"]
     if s:
         if stab_pass == 1:
@@ -337,17 +384,37 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
     with ffstage.partial_file(output) as temp, tempfile.TemporaryDirectory() as work:
         if params["lut"]:
             shutil.copyfile(params["lut"]["path"], Path(work) / "grade.cube")
-        if params["reframe"] and (params["reframe"]["keyframes"] or correction):
-            (Path(work) / "view.cmd").write_text(
-                keyframe_commands(params["reframe"], info["duration"], info["fps"] or 30.0, correction), encoding="utf-8")
-        # Hardware decoding when a GPU decoder exists (filters still run on the CPU).
-        base = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-v", "error", *ffstage.hwaccel_args(str(source)), "-i", str(source)]
-        if params["stabilize"]:
-            _run(base + ["-map", "0:v:0", "-vf", graph(params, 1, correction), "-f", "null", "-"],
-                 work, timeout, "stabilisation analysis")
-        _run(base + ["-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-vf", graph(params, correction=correction),
-                     *ffstage.encoder_args(encoder, params["video"]["quality"]), "-c:a", "copy",
-                     "-movflags", "+faststart", "-f", "mp4", str(temp)], work, timeout, "effects render")
+
+        def encode(device: str | None) -> str:
+            """Render to ``temp``, with the view on Vulkan GPU ``device`` or on the CPU; returns the filter chain."""
+            gpu = device is not None
+            tags = _color_tags(source) if gpu else None
+            if params["reframe"] and (params["reframe"]["keyframes"] or correction):
+                (Path(work) / "view.cmd").write_text(
+                    keyframe_commands(params["reframe"], info["duration"], info["fps"] or 30.0, correction, gpu),
+                    encoding="utf-8")
+            # Hardware decoding when a GPU decoder exists.
+            base = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-v", "error",
+                    *(["-init_hw_device", f"vulkan=vk:{device}", "-filter_hw_device", "vk"] if gpu else []),
+                    *ffstage.hwaccel_args(str(source)), "-i", str(source)]
+            if params["stabilize"]:
+                _run(base + ["-map", "0:v:0", "-vf", graph(params, 1, correction, tags), "-f", "null", "-"],
+                     work, timeout, "stabilisation analysis")
+            chain = graph(params, correction=correction, gpu_tags=tags)
+            _run(base + ["-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-vf", chain,
+                         *ffstage.encoder_args(encoder, params["video"]["quality"]), "-c:a", "copy",
+                         "-movflags", "+faststart", "-f", "mp4", str(temp)], work, timeout, "effects render")
+            return chain
+
+        device = ffstage.vulkan_device() if params["reframe"] else None
+        try:
+            chain = encode(device)
+        except CliError as exc:
+            if device is None or exc.error_code != "effects_ffmpeg_failed":
+                raise
+            temp.unlink(missing_ok=True)  # ffmpeg does not overwrite
+            chain = encode(None)
+            warnings.append(f"the GPU could not render the view, so the CPU did: {exc.message[-300:]}")
         out = analysis.describe(temp)
         frames = media.full_decode(temp, timeout=timeout)
         failures = []
@@ -366,6 +433,6 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
     return {"ok": True, "sha256": digest, "size": out["size"], "duration": out["duration"], "video_frames": frames,
             "source_frames": source_frames, "width": out["width"], "height": out["height"], "fps": out["fps"],
             "video_codec": out["video_codec"], "pix_fmt": out["pix_fmt"], "encoder": encoder,
-            "filter_chain": graph(params, correction=correction), "warnings": warnings,
+            "filter_chain": chain, "warnings": warnings,
             **({"level": levelled} if correction else {}),
             "elapsed_ms": round((time.monotonic() - started) * 1000)}
