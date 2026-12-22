@@ -231,7 +231,12 @@ def path_url(path: str) -> str:
 
 
 def build_xml(timeline: dict, cut: dict) -> bytes:
-    """FCP7 XML (xmeml v4): one video and one stereo audio track, a clipitem per kept segment."""
+    """FCP7 XML (xmeml v4): one video track and one audio track, a clipitem per kept segment.
+
+    FCP7 has no stereo track: a stereo clip is a left and a right clipitem on
+    two linked tracks, which Premiere's own attributes mark as one stereo track.
+    A single clipitem would be imported as mono, 3 dB down.
+    """
     fps = cut["fps"]
     to_frames = lambda seconds: round(seconds * fps)
     root = ET.Element("xmeml", version="4")
@@ -253,11 +258,15 @@ def build_xml(timeline: dict, cut: dict) -> bytes:
     aformat = ET.SubElement(ET.SubElement(audio, "format"), "samplecharacteristics")
     _text(aformat, "depth", 16)
     _text(aformat, "samplerate", 48000)
-    atrack = ET.SubElement(audio, "track")
+    stereo = any((cut["files"][p["file"]]["audio_channels"] or 0) > 1 for p in cut["pieces"])
+    atracks = [ET.SubElement(audio, "track", {"currentExplodedTrackIndex": str(i), "totalExplodedTrackCount": "2",
+                                              "premiereTrackType": "Stereo"} if stereo else {})
+               for i in range(2 if stereo else 1)]
     file_ids, declared, position, counter = {}, set(), 0, 0
     # A link's clipindex is the clip's 1-based position in its own track; the
-    # audio track skips pieces without audio, so it counts separately.
-    track_index = {"video": 0, "audio": 0}
+    # audio tracks skip pieces they have no channel for, so each counts separately.
+    tracks = [("video", 1, vtrack)] + [("audio", i, track) for i, track in enumerate(atracks, 1)]
+    position_in = {(kind, number): 0 for kind, number, _track in tracks}
     for piece in cut["pieces"]:
         info = cut["files"][piece["file"]]
         file_id = file_ids.setdefault(piece["file"], f"file-{len(file_ids) + 1}")
@@ -265,14 +274,15 @@ def build_xml(timeline: dict, cut: dict) -> bytes:
         for s, e in piece["segments"]:
             counter += 1
             length = to_frames(e) - to_frames(s)
-            ids = {"video": f"clipitem-v{counter}", "audio": f"clipitem-a{counter}"}
-            track_index["video"] += 1
-            if info["has_audio"]:
-                track_index["audio"] += 1
-            for kind, track in (("video", vtrack), ("audio", atrack)):
-                if kind == "audio" and not info["has_audio"]:
-                    continue
-                item = ET.SubElement(track, "clipitem", id=ids[kind])
+            channels = min(info["audio_channels"] or 1, 2) if info["has_audio"] else 0
+            used = [t for t in tracks if t[0] == "video" or t[1] <= channels]
+            ids = {(kind, number): f"clipitem-{kind[0]}{counter}" + ("r" if number == 2 else "") for kind, number, _track in used}
+            for key in ids:
+                position_in[key] += 1
+            for kind, number, track in used:
+                item = ET.SubElement(track, "clipitem", id=ids[kind, number])
+                if kind == "audio":
+                    item.set("premiereChannelType", "stereo" if channels == 2 else "mono")
                 _text(item, "name", name)
                 _text(item, "enabled", "TRUE")
                 _text(item, "duration", to_frames(info["duration"]))
@@ -304,15 +314,18 @@ def build_xml(timeline: dict, cut: dict) -> bytes:
                 if kind == "audio":
                     source = ET.SubElement(item, "sourcetrack")
                     _text(source, "mediatype", "audio")
-                    _text(source, "trackindex", 1)
-                if info["has_audio"]:
-                    for link_kind, link_id in ids.items():
+                    _text(source, "trackindex", number)
+                if channels:
+                    for (link_kind, link_number), link_id in ids.items():
                         link = ET.SubElement(item, "link")
                         _text(link, "linkclipref", link_id)
                         _text(link, "mediatype", link_kind)
-                        _text(link, "trackindex", 1)
-                        _text(link, "clipindex", track_index[link_kind])
+                        _text(link, "trackindex", link_number)
+                        _text(link, "clipindex", position_in[link_kind, link_number])
             position += length
+    if stereo:
+        for number, track in enumerate(atracks, 1):
+            _text(track, "outputchannelindex", number)
     ET.indent(root)
     return b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n' + ET.tostring(root, encoding="utf-8")
 
