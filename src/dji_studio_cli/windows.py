@@ -633,10 +633,6 @@ def click(x: int, y: int, count: int = 1) -> None:
         time.sleep(0.08)
 
 
-def click_relative(rect: WindowRect, rx: float, ry: float) -> None:
-    click(*rect.point(rx, ry))
-
-
 def drag_slow(x1: int, y1: int, x2: int, y2: int, steps: int = 80) -> None:
     """Hold the left button long enough for Qt's cross-widget drag-and-drop."""
     if message_mode():

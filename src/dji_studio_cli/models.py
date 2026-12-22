@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -70,8 +71,27 @@ class JobResult:
     error: dict | None = None
     verification: dict | None = None
 
+    @classmethod
+    def from_payload(cls, payload: dict) -> JobResult:
+        """The result an ``export`` child or an ffmpeg stage reported as JSON."""
+        return cls(payload.get("job_id"), payload.get("status", "failed"), payload.get("input"),
+                   payload.get("output"), payload.get("backend", "dji-studio-gui"), payload.get("studio_version"),
+                   payload.get("elapsed_ms", 0), payload.get("error"), payload.get("verification"))
+
     def public(self) -> dict:
         result = asdict(self)
         if result["verification"] is None:
             result.pop("verification")
         return result
+
+
+def last_json_object(text: str | None) -> dict | None:
+    """The last JSON object among the lines a child process printed."""
+    for line in reversed((text or "").splitlines()):
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            return payload
+    return None

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import SUPPORTED_STUDIO_VERSION
 from .errors import CliError, EXIT_INPUT, EXIT_UNSUPPORTED
+from .media import sha256_file
 from .models import DraftInfo, NativeTask
 
 
@@ -34,14 +35,6 @@ def app_paths() -> dict[str, Path]:
         "media_db": root / "media_db" / "data.db",
         "compose": root / "compose",
     }
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def find_install() -> dict:
@@ -82,8 +75,8 @@ def find_install() -> dict:
                             "launcher": str(launcher) if launcher.exists() else None,
                             "worker": str(worker) if worker.exists() else None,
                             "supported": version == SUPPORTED_STUDIO_VERSION,
-                            "launcher_sha256": _sha256_file(launcher) if launcher.exists() else None,
-                            "worker_sha256": _sha256_file(worker) if worker.exists() else None,
+                            "launcher_sha256": sha256_file(launcher) if launcher.exists() else None,
+                            "worker_sha256": sha256_file(worker) if worker.exists() else None,
                         }
                 except OSError:
                     continue

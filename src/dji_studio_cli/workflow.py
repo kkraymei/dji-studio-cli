@@ -16,14 +16,15 @@ Outputs are never overwritten: a clip whose parameters changed is rendered to
 the next ``name.vN.mp4``. Per-clip results live in
 ``<spec dir>/.dji-studio-cli/<spec stem>.state.json``.
 
-Each clip runs up to two stages, in this order:
+Each clip runs up to three stages, in this order:
 
 * ``dji``: native DJI Studio export (GUI automation; use ``--headless``).
   ``"dji": false`` skips it for an MP4/MOV source that needs no Studio work.
+* ``effects``: ffmpeg filters on the picture, audio copied (see :mod:`effects`).
 * ``audio``: ffmpeg filters on the audio, video stream copied untouched
   (see :mod:`audio`). It never touches the desktop.
 
-When both run, the Studio export goes to a cached intermediate under
+Every stage but the last writes a cached intermediate under
 ``<output_dir>/.stages/<clip id>/`` named by its parameters, so changing only
 audio parameters re-runs only the audio stage.
 """
@@ -42,6 +43,7 @@ from . import audio, effects as effects_stage, timeline as timeline_stage
 from . import DEFAULT_PRESET, PANORAMA_8K, PANORAMA_PRESET, PANORAMA_PRESETS, AVC_PRESET
 from .errors import CliError, EXIT_INPUT, EXIT_OK, EXIT_TIMEOUT, EXIT_UNSUPPORTED
 from .ffstage import check_keys as _check_keys, spec_error as _spec_error
+from .models import JobResult, last_json_object
 
 SPEC_VERSION = 1
 RAW_SUFFIXES = {".osv", ".mp4", ".mov", ".m4v"}
@@ -564,13 +566,9 @@ def _run_export(item: dict) -> tuple[dict, int]:
     command += ["--", item["export_input"]]
     completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    for line in reversed((completed.stdout or "").splitlines()):
-        try:
-            payload = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(payload, dict):
-            return payload, completed.returncode
+    payload = last_json_object(completed.stdout)
+    if payload is not None:
+        return payload, completed.returncode
     error = CliError(4, "apply_child_failed", (completed.stderr or "export child failed").strip()[-500:])
     return {"job_id": None, "status": "failed", "input": item["export_input"], "output": item["output"],
             "error": error.as_error()}, completed.returncode or 4
@@ -749,7 +747,6 @@ def apply_needs_hidden_desktop(spec: str) -> bool:
 def cmd_apply(args) -> int:
     from . import headless
     from .cli import FORBID_GUI_ENV, _close_test_studio, _print_json, _result_summary, gui_forbidden
-    from .models import JobResult
     from .windows import find_dji_window
     started = time.monotonic()
     emit = _print_json if args.json else (lambda obj: print(_human_apply(obj), flush=True))
@@ -856,10 +853,7 @@ def cmd_apply(args) -> int:
                                                       if entry.get("output") else []),
             }
             write_state(spec_path, state)
-        results.append((JobResult(payload.get("job_id"), payload.get("status", "failed"), payload.get("input"),
-                                  payload.get("output"), payload.get("backend", "dji-studio-gui"),
-                                  payload.get("studio_version"), payload.get("elapsed_ms", 0), payload.get("error"),
-                                  payload.get("verification")), code))
+        results.append((JobResult.from_payload(payload), code))
         if payload.get("stage") == "dji" and (
                 code == EXIT_TIMEOUT or (payload.get("error") or {}).get("code") == "apply_child_failed"):
             # Studio may still be encoding: stop here and resume with the same approval.
@@ -877,9 +871,7 @@ def cmd_apply(args) -> int:
         else:
             payload, code = _run_timeline(spec_path, state, plan, step)
             emit(payload)
-            results.append((JobResult(None, payload["status"], "timeline", payload.get("output"), "ffmpeg-timeline",
-                                      None, payload.get("elapsed_ms", 0), payload.get("error"),
-                                      payload.get("verification")), code))
+            results.append((JobResult.from_payload(payload), code))
     summary, code = _result_summary(results, round((time.monotonic() - started) * 1000))
     summary.update(plan_hash=plan["plan_hash"], unprocessed=unprocessed)
     found = current_outputs(plan, state)

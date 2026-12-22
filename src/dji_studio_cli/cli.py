@@ -17,7 +17,7 @@ from .errors import (
     CliError, EXIT_EXPORT, EXIT_INPUT, EXIT_OK, EXIT_PARTIAL, EXIT_TIMEOUT,
     EXIT_UNSUPPORTED,
 )
-from .models import JobResult, JobSpec
+from .models import JobResult, JobSpec, last_json_object
 from . import headless, media, studio
 from .windows import close_window, desktop_report, find_dji_window, keep_awake, studio_windows_by_desktop, window_process_path
 
@@ -500,20 +500,13 @@ def _run_raw_batch(source: Path, output_dir: Path, args) -> int:
         child_started = time.monotonic()
         completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                    env={**os.environ, "DJI_CLI_BATCH_SOURCE": str(source)})
-        payload = None
-        for line in reversed((completed.stdout or "").splitlines()):
-            try:
-                payload = json.loads(line)
-                break
-            except json.JSONDecodeError:
-                continue
-        if not isinstance(payload, dict):
+        payload = last_json_object(completed.stdout)
+        if payload is None:
             error = CliError(EXIT_EXPORT, "raw_batch_child_failed", (completed.stderr or "raw export child failed").strip()[:500])
             payload = _error_result(error, input_value=str(material), output=str(output)).public()
         payload["elapsed_ms"] = round((time.monotonic() - child_started) * 1000)
         emit(payload)
-        result = JobResult(payload.get("job_id"), payload.get("status", "failed"), payload.get("input"), payload.get("output"), payload.get("backend", "dji-studio-gui"), payload.get("studio_version"), payload.get("elapsed_ms", 0), payload.get("error"), payload.get("verification"))
-        results.append((result, completed.returncode))
+        results.append((JobResult.from_payload(payload), completed.returncode))
         crashed = (payload.get("error") or {}).get("code") == "raw_batch_child_failed"
         if completed.returncode == EXIT_TIMEOUT or crashed:
             # Bind an interrupted batch to this exact Studio session.
