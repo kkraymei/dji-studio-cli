@@ -59,6 +59,11 @@ kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
 kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
 
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
@@ -326,6 +331,32 @@ def keep_awake():
         yield
     finally:
         kernel32.SetThreadExecutionState(0x80000000)
+
+
+LOCK_PREFIX = "Local\\dji-studio-cli-"
+STUDIO_LOCK = "studio"  # held by whichever command is driving Studio
+
+
+@contextlib.contextmanager
+def exclusive(name: str):
+    """Yield True while this process alone holds the named lock, False if another one has it.
+
+    A named mutex needs no file and Windows frees it when its owner dies, so a
+    killed run never leaves a stale lock. The owning thread may take it again.
+    """
+    handle = kernel32.CreateMutexW(None, False, LOCK_PREFIX + name)
+    if not handle:  # an elevated process owns it
+        yield False
+        return
+    try:
+        held = kernel32.WaitForSingleObject(handle, 0) in (0, 0x80)  # WAIT_OBJECT_0, WAIT_ABANDONED
+        try:
+            yield held
+        finally:
+            if held:
+                kernel32.ReleaseMutex(handle)
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def input_desktop_available() -> bool:

@@ -30,6 +30,7 @@ audio parameters re-runs only the audio stage.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -65,6 +66,17 @@ def _digest(value) -> str:
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
 
 
+def _seconds_text(ticks: int) -> str:
+    """Seconds as text that ``parse_range`` reads back as the same project frame.
+
+    ``:g`` keeps six digits, too few for most frames past 10 s. It stays where
+    it is exact enough, so the parameter hashes of finished clips do not change.
+    """
+    seconds = ticks / 30000
+    short = f"{seconds:g}"
+    return short if abs(float(short) - seconds) <= 1e-6 else f"{seconds:.9f}".rstrip("0")
+
+
 def _dji_params(where: str, defaults: dict | None, override) -> dict | None:
     if override is False or (override is None and defaults is None):
         return None  # stage skipped
@@ -79,14 +91,14 @@ def _dji_params(where: str, defaults: dict | None, override) -> dict | None:
     if value is not None:
         from .cli import parse_range  # cli imports this module
         if isinstance(value, list) and len(value) == 2 and all(isinstance(v, (int, float)) for v in value):
-            value = f"{value[0]:g}:{value[1]:g}"
+            value = f"{value[0]!r}:{value[1]!r}"
         if not isinstance(value, str):
             raise _spec_error(f"{where}.dji.range must be \"START:END\" or [start, end] in seconds")
         try:
             start, end = parse_range(value)
         except CliError as exc:
             raise _spec_error(f"{where}.dji.range: {exc.message}") from exc
-        value = f"{start / 30000:g}:{end / 30000:g}"
+        value = f"{_seconds_text(start)}:{_seconds_text(end)}"
     timeout = merged.get("timeout", 1800.0 if preset in PANORAMA_PRESETS else 900.0)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
         raise _spec_error(f"{where}.dji.timeout must be a positive number of seconds")
@@ -194,9 +206,60 @@ def read_state(spec_path: Path) -> dict:
         state = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(state, dict) or not isinstance(state.get("clips"), dict):
             raise ValueError("missing clips object")
-        return state
     except (OSError, ValueError) as exc:
         raise CliError(EXIT_INPUT, "state_corrupt", f"Workflow state {path} is unreadable ({exc}); it was left untouched") from exc
+    _follow_moved_paths(state)
+    return state
+
+
+def _real(path: str | None) -> str | None:
+    return str(Path(path).resolve()) if path else path
+
+
+def _follow_moved_paths(state: dict) -> None:
+    """Rewrite records made under a path that now leads elsewhere, as if made at the real one.
+
+    Hashes cover absolute paths. When a project directory is renamed and a
+    junction keeps the old name, the recorded files are still the very same
+    ones, but every hash would differ and everything would render again. Only
+    what the file system itself resolves to the new place is rewritten, and a
+    source only while it still has its recorded size and time.
+    """
+    hashes = {}
+    for entry in state["clips"].values():
+        params = entry.get("params")
+        if not params or not entry.get("output") or _digest(params) != entry.get("params_hash"):
+            continue
+        moved = json.loads(json.dumps(params))
+        moved["output"] = _real(params["output"])
+        if Path(params["source"]).suffix.lower() in RAW_SUFFIXES:
+            moved["source"] = _real(params["source"])
+            if moved["source"] != params["source"]:
+                try:
+                    if _file_fingerprint(Path(params["source"])) != params["source_fingerprint"]:
+                        continue
+                    moved["source_fingerprint"] = _file_fingerprint(Path(moved["source"]))
+                except OSError:
+                    continue
+        lut = (moved.get("effects") or {}).get("lut")
+        if lut:
+            lut["path"] = _real(lut["path"])
+        entry["output"] = _real(entry["output"])
+        before, after = _stage_hashes(params), _stage_hashes(moved)
+        for name, record in (entry.get("stages") or {}).items():
+            record["output"] = _real(record["output"])
+            if record["params_hash"] == before.get(name):
+                record["params_hash"] = after[name]
+        hashes[entry["params_hash"]] = entry["params_hash"] = _digest(moved)
+        entry["params"] = moved
+    timeline = state.get("timeline") or {}
+    params = timeline.get("params")
+    if params and _digest(params) == timeline.get("params_hash"):
+        spec = {**params["timeline"], **{key: _real(params["timeline"].get(key)) for key in ("output", "xml")}}
+        moved = {"timeline": spec, "inputs": {cid: hashes.get(value, value) for cid, value in params["inputs"].items()}}
+        timeline.update(params=moved, params_hash=_digest(moved))
+        for record in (timeline.get("outputs") or {}).values():
+            record.update(output=_real(record["output"]), params_hash=timeline["params_hash"])
 
 
 def write_state(spec_path: Path, state: dict) -> None:
@@ -218,15 +281,19 @@ def _file_duration(path: Path) -> float | None:
         return None
 
 
+def _file_fingerprint(path: Path) -> str:
+    stat = path.stat()
+    return hashlib.sha256(f"{os.path.normcase(str(path))}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")).hexdigest()
+
+
 def _resolve_source(clip: dict) -> dict:
     """Fingerprint a clip's source; ``blockers`` explains why it cannot run."""
     if clip["source_kind"] == "file":
         path = Path(clip["source"])
         try:
-            stat = path.stat()
+            fingerprint = _file_fingerprint(path)
         except OSError:
             return {"blockers": [{"code": "source_missing", "message": f"Source file not found: {path}"}]}
-        material = f"{os.path.normcase(str(path))}|{stat.st_size}|{stat.st_mtime_ns}"
         blockers = []
         if clip["dji"] is None:
             if path.suffix.lower() == ".osv":
@@ -245,7 +312,7 @@ def _resolve_source(clip: dict) -> dict:
                                                     f"{info['width']}x{info['height']}"})
                 except CliError as exc:
                     blockers.append({"code": "source_unreadable", "message": exc.message})
-        return {"fingerprint": hashlib.sha256(material.encode("utf-8")).hexdigest(),
+        return {"fingerprint": fingerprint,
                 "duration": _file_duration(path), "export_input": str(path), "blockers": blockers}
     if clip["dji"] is None:
         return {"blockers": [{"code": "draft_needs_dji", "message": "A draft source needs the dji stage"}]}
@@ -302,6 +369,12 @@ def _output_intact(entry: dict) -> bool:
     return stat.st_size == entry.get("output_size") and stat.st_mtime_ns == entry.get("output_mtime_ns")
 
 
+def _xml_current(recorded: dict, clip_files: list[str]) -> bool:
+    """False when the recorded timeline XML names a clip file that has since been replaced."""
+    xml = recorded.get("xml")
+    return xml is None or timeline_stage.xml_references_only(xml["output"], clip_files)
+
+
 def _stage_path(clip: dict, stage: str, stage_hash: str) -> str:
     output_dir = Path(clip["output"]).parent
     return str(output_dir / STAGES_DIR / clip["id"] / f"{stage}-{stage_hash[:16]}.mp4")
@@ -310,23 +383,31 @@ def _stage_path(clip: dict, stage: str, stage_hash: str) -> str:
 STAGE_ORDER = ("dji", "effects", "audio")
 
 
+def _stage_hashes(params: dict) -> dict[str, str]:
+    """Hash of each stage a clip runs: its parameters and the hash of its input."""
+    hashes, previous = {}, params["source_fingerprint"]
+    for name in STAGE_ORDER:
+        if params.get(name) is None:
+            continue
+        if name == "dji":
+            previous = _digest({key: params[key] for key in ("source", "source_fingerprint", "dji")})
+        else:
+            previous = _digest({"input": previous, name: params[name]})
+        hashes[name] = previous
+    return hashes
+
+
 def _plan_stages(clip: dict, params: dict, entry: dict, final_output: str) -> list[dict]:
     """Stage steps for a clip that will run; the last one writes the final output.
 
-    Each stage's hash covers its parameters and the hash of its input, so an
-    intermediate file is reused exactly when nothing upstream changed. Stages
-    before a reusable intermediate are not needed at all ("unused").
+    An intermediate file is reused exactly when nothing upstream changed (see
+    :func:`_stage_hashes`). Stages before a reusable intermediate are not needed
+    at all ("unused").
     """
-    stages, previous = [], params["source_fingerprint"]
-    names = [name for name in STAGE_ORDER if clip[name] is not None]
+    stages, hashes = [], _stage_hashes(params)
     cached_all = entry.get("stages") or {}
-    for index, name in enumerate(names):
-        if name == "dji":
-            stage_hash = _digest({key: params[key] for key in ("source", "source_fingerprint", "dji")})
-        else:
-            stage_hash = _digest({"input": previous, name: clip[name]})
-        previous = stage_hash
-        if index == len(names) - 1:
+    for index, (name, stage_hash) in enumerate(hashes.items()):
+        if index == len(hashes) - 1:
             stages.append({"stage": name, "action": "render", "output": final_output, "params_hash": stage_hash})
             continue
         cached = cached_all.get(name) or {}
@@ -362,9 +443,11 @@ def _plan_timeline(spec: dict, items: list[dict], entry: dict) -> dict:
         step["blockers"].append({"code": "ffmpeg_missing", "message": "ffmpeg is required for the timeline"})
     pending = entry.get("pending") or {}
     recorded = entry.get("outputs") or {}
+    intact = bool(recorded) and all(_output_intact(r) for r in recorded.values())
+    linked = intact and _xml_current(recorded, [by_id[cid]["output"] for cid in used])
     if step["blockers"]:
         step.update(action="blocked", version=1)
-    elif entry.get("params_hash") == params_hash and recorded and all(_output_intact(r) for r in recorded.values()):
+    elif entry.get("params_hash") == params_hash and linked:
         step.update(action="skip", reason="unchanged", version=entry.get("version", 1))
     elif pending.get("params_hash") == params_hash:
         step.update(action=pending["action"], reason=pending.get("reason"), resume=True, version=pending["version"])
@@ -375,7 +458,8 @@ def _plan_timeline(spec: dict, items: list[dict], entry: dict) -> dict:
             paths = [_versioned(timeline[k], version) for k in ("output", "xml")]
             if not any(p and Path(p).exists() for p in paths):
                 break
-        reason = "params_changed" if entry["params_hash"] != params_hash else "output_missing_or_changed"
+        reason = ("params_changed" if entry["params_hash"] != params_hash
+                  else "clip_files_changed" if intact else "output_missing_or_changed")
         step.update(action="rerender", reason=reason, version=version,
                     changes=_changes(entry.get("params", {}), params))
     else:
@@ -666,7 +750,10 @@ def _run_timeline(spec_path: Path, state: dict, plan: dict, step: dict) -> tuple
 
 
 def current_outputs(plan: dict, state: dict) -> dict:
-    """The files the spec currently describes: recorded with the plan's parameter hash and still on disk.
+    """The files the spec currently describes: recorded with the plan's parameter hash and unchanged since.
+
+    "Unchanged" is the test ``plan`` uses to skip a clip, so a file this calls ready is never one
+    that ``plan`` would render again.
 
     ``outputs`` is the flat media list other CLIs read (Adobe CLI's ``--files`` takes it);
     the timeline XML is listed apart because it is a sequence, not media.
@@ -674,9 +761,8 @@ def current_outputs(plan: dict, state: dict) -> dict:
     clips, missing = {}, []
     for item in plan["items"]:
         record = state["clips"].get(item["id"]) or {}
-        path = record.get("output")
-        if record.get("params_hash") == item["params_hash"] and path and Path(path).is_file():
-            clips[item["id"]] = path
+        if record.get("params_hash") == item["params_hash"] and _output_intact(record):
+            clips[item["id"]] = record["output"]
         else:
             missing.append(item["id"])
     timeline = None
@@ -687,9 +773,9 @@ def current_outputs(plan: dict, state: dict) -> dict:
         timeline = {}
         for key in ("output", "xml"):
             if step.get(key):
-                path = (files.get(key) or {}).get("output")
-                if path and Path(path).is_file():
-                    timeline[key] = path
+                record = files.get(key) or {}
+                if _output_intact(record) and (key != "xml" or _xml_current(files, list(clips.values()))):
+                    timeline[key] = record["output"]
                 else:
                     missing.append(f"timeline.{key}")
     # The approved cut as a plain list of (file, in, out) in source seconds, the format of
@@ -747,9 +833,14 @@ def apply_needs_hidden_desktop(spec: str) -> bool:
 
 
 def cmd_apply(args) -> int:
+    with contextlib.ExitStack() as locks:
+        return _apply(args, locks)
+
+
+def _apply(args, locks: contextlib.ExitStack) -> int:
     from . import headless
-    from .cli import FORBID_GUI_ENV, _close_test_studio, _print_json, _result_summary, gui_forbidden
-    from .windows import find_dji_window
+    from .cli import FORBID_GUI_ENV, _close_test_studio, _print_json, _result_summary, gui_forbidden, studio_busy
+    from .windows import STUDIO_LOCK, exclusive, find_dji_window
     started = time.monotonic()
     emit = _print_json if args.json else (lambda obj: print(_human_apply(obj), flush=True))
     spec_path = Path(args.spec).expanduser()
@@ -760,6 +851,11 @@ def cmd_apply(args) -> int:
               "exit_code": error.exit_code, "elapsed_ms": round((time.monotonic() - started) * 1000)})
         return error.exit_code
 
+    # Taken before planning: two runs of one spec would render to the same files and state.
+    lock = "spec-" + _digest(os.path.normcase(str(state_path(spec_path))))
+    if not locks.enter_context(exclusive(lock)):
+        return refuse(CliError(EXIT_UNSUPPORTED, "apply_in_progress",
+                               "Another apply of this spec is still running; wait for it to finish, then run plan again"))
     try:
         plan = build_plan(spec_path)
     except CliError as exc:
@@ -780,6 +876,8 @@ def cmd_apply(args) -> int:
                                f"{FORBID_GUI_ENV}=1 forbids the GUI mode, which uses your mouse, keyboard and "
                                "clipboard, and this plan runs DJI Studio. Add --headless (MCP: headless=true)."),
                       plan_hash=plan["plan_hash"])
+    if needs_studio and not locks.enter_context(exclusive(STUDIO_LOCK)):
+        return refuse(studio_busy(), plan_hash=plan["plan_hash"])
     resuming = any(item.get("resume") for item in run)
     if needs_studio and find_dji_window() and not resuming:
         return refuse(CliError(EXIT_UNSUPPORTED, "studio_must_be_closed",

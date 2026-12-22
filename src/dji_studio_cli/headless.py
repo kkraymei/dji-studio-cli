@@ -108,13 +108,13 @@ def _forward(source, sink, position: int, decoder, final: bool = False) -> int:
     return position + len(data)
 
 
-def _refuse(argv: list[str], error: CliError) -> int:
+def refuse(argv: list[str], error: CliError) -> int:
     if "--json" in argv:
         payload = {"job_id": None, "status": "failed", "input": None, "output": None,
                    "backend": "dji-studio-headless", "studio_version": None, "elapsed_ms": 0,
                    "error": error.as_error()}
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
-        if argv and argv[0] == "batch":
+        if argv and argv[0] in {"batch", "apply"}:
             print(json.dumps({"type": "summary", "total": 1, "succeeded": 0, "skipped": 0, "failed": 1,
                               "partial": False, "exit_code": error.exit_code, "elapsed_ms": 0}), flush=True)
     else:
@@ -125,7 +125,7 @@ def _refuse(argv: list[str], error: CliError) -> int:
 def run_headless(argv: list[str]) -> int:
     """Re-run ``argv`` on the private desktop and relay its output and exit code."""
     if find_dji_window():
-        return _refuse(argv, CliError(
+        return refuse(argv, CliError(
             EXIT_UNSUPPORTED, "studio_visible",
             "DJI Studio is open on your desktop. Studio is single-instance; close it before using --headless."))
     desktop = _ensure_desktop()
@@ -160,8 +160,8 @@ def run_headless(argv: list[str]) -> int:
                     0x08000400,  # CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
                     ctypes.cast(block, ctypes.c_void_p), os.getcwd(), ctypes.byref(startup), ctypes.byref(info))
                 if not created:
-                    return _refuse(argv, CliError(EXIT_UNSUPPORTED, "headless_spawn_failed",
-                                                  f"Could not start the headless worker (error {ctypes.get_last_error()})"))
+                    return refuse(argv, CliError(EXIT_UNSUPPORTED, "headless_spawn_failed",
+                                                 f"Could not start the headless worker (error {ctypes.get_last_error()})"))
             out_pos = err_pos = 0
             out_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
             err_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")

@@ -16,7 +16,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from . import analysis, ffstage, media
 from .errors import CliError, EXIT_INPUT, EXIT_VALIDATION
@@ -228,6 +228,28 @@ def _text(parent: ET.Element, tag: str, value) -> ET.Element:
 
 def path_url(path: str) -> str:
     return "file://localhost/" + quote(Path(path).as_posix().lstrip("/"), safe="/:")
+
+
+def xml_references_only(xml_path: str, files) -> bool:
+    """Whether every media file the XML points at is one of ``files``.
+
+    A clip re-rendered after its file was lost gets a new name, which the
+    parameters do not show; an XML still naming the old file imports offline.
+    """
+    known = {unquote(path_url(path)).casefold() for path in files}
+    prefix = "file://localhost/"
+
+    def is_known(url: str) -> bool:
+        url = unquote(url)
+        if url.casefold() in known:
+            return True
+        # The same file under a directory's earlier name, which a junction keeps.
+        return url.startswith(prefix) and unquote(path_url(Path(url[len(prefix):]).resolve())).casefold() in known
+    try:
+        used = [el.text or "" for el in ET.parse(xml_path).iter("pathurl")]
+    except (OSError, ET.ParseError):
+        return False
+    return all(map(is_known, used))
 
 
 def build_xml(timeline: dict, cut: dict) -> bytes:
