@@ -1,0 +1,16 @@
+#!/bin/sh
+# Run the CLI from this checkout on macOS (dji-studio.cmd does the same on Windows).
+ROOT=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd) || exit 1
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+if [ -x "$ROOT/.venv/bin/python" ]; then
+    PYTHON=$ROOT/.venv/bin/python
+elif [ -n "$DJI_STUDIO_PYTHON" ]; then
+    PYTHON=$DJI_STUDIO_PYTHON
+else
+    PYTHON=$(command -v python3) || { echo "dji-studio: Python 3.11+ was not found. Create .venv or set DJI_STUDIO_PYTHON." >&2; exit 3; }
+fi
+if ! "$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+    echo "dji-studio: $PYTHON is older than Python 3.11. Create .venv or set DJI_STUDIO_PYTHON." >&2
+    exit 3
+fi
+exec "$PYTHON" -m dji_studio_cli "$@"

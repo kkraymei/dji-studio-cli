@@ -16,6 +16,7 @@ from .errors import (
 from .models import DraftInfo, JobResult, JobSpec
 from .media import sha256_file
 from . import studio
+from .host import desktop, rename_new, same_name_key
 
 
 def utc_now() -> str:
@@ -80,7 +81,7 @@ def job_identity(source_fingerprint: str, preset: str, studio_version: str, outp
         source_fingerprint,
         preset,
         studio_version,
-        os.path.normcase(str(output.resolve())),
+        same_name_key(output.resolve()),
         f"{range_ticks[0]}:{range_ticks[1]}",
     ])
     return "job-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
@@ -145,8 +146,8 @@ def _same_path(left: str | os.PathLike | None, right: str | os.PathLike | None) 
     if not left or not right:
         return False
     try:
-        left_path = os.path.normcase(str(Path(left).expanduser().resolve(strict=False)))
-        right_path = os.path.normcase(str(Path(right).expanduser().resolve(strict=False)))
+        left_path = same_name_key(Path(left).expanduser().resolve(strict=False))
+        right_path = same_name_key(Path(right).expanduser().resolve(strict=False))
         return left_path == right_path
     except (OSError, TypeError, ValueError):
         return False
@@ -444,8 +445,7 @@ def _recovery_failure(
 def _publish_no_overwrite(staging: Path, final: Path) -> None:
     final.parent.mkdir(parents=True, exist_ok=True)
     try:
-        # On Windows os.rename fails when the destination exists.
-        os.rename(staging, final)
+        rename_new(staging, final)
     except FileExistsError:
         raise CliError(EXIT_INPUT, "output_exists", f"Refusing to overwrite existing output: {final}")
     except OSError as exc:
@@ -460,7 +460,7 @@ def _set_aside(staging: Path) -> None:
     while (aside := staging.with_name(f"{staging.stem}.interrupted-{number}{staging.suffix}")).exists():
         number += 1
     try:
-        os.rename(staging, aside)
+        rename_new(staging, aside)
     except OSError as exc:
         raise CliError(EXIT_INPUT, "staging_locked", f"Cannot move the interrupted export aside: {exc}") from exc
 
@@ -486,8 +486,7 @@ def execute_job(
         return round((time.monotonic() - started) * 1000)
 
     if previous and previous.get("status") in {"running", "validated"} and previous.get("batch_worker"):
-        from .windows import process_active
-        if process_active(int(previous["batch_worker"])):
+        if desktop.process_active(int(previous["batch_worker"])):
             error = CliError(EXIT_INPUT, "batch_worker_active", "Original batch worker is still running")
             return _result(spec, "failed", elapsed(), error=error.as_error()), EXIT_INPUT
 

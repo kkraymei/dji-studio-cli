@@ -4,21 +4,25 @@ import copy
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import sqlite3
 import tempfile
+import subprocess
 import time
-import winreg
 from pathlib import Path
 
-from . import SUPPORTED_STUDIO_VERSION
+from . import SUPPORTED_STUDIO_VERSION, nova
 from .errors import CliError, EXIT_INPUT, EXIT_UNSUPPORTED
+from .host import IS_WINDOWS, desktop, same_name_key
 from .media import sha256_file
 from .models import DraftInfo, NativeTask
 
 
 def local_app_dir() -> Path:
+    if not IS_WINDOWS:
+        return Path.home() / "Library" / "Application Support" / "DJI Studio"
     base = os.environ.get("LOCALAPPDATA")
     if not base:
         raise CliError(EXIT_UNSUPPORTED, "environment", "LOCALAPPDATA is not available")
@@ -38,6 +42,46 @@ def app_paths() -> dict[str, Path]:
 
 
 def find_install() -> dict:
+    found = _windows_install() if IS_WINDOWS else _mac_install()
+    return found or {"version": None, "install_dir": None, "launcher": None, "worker": None,
+                     "supported": False, "launcher_sha256": None, "worker_sha256": None}
+
+
+def _mac_install() -> dict | None:
+    """DJI Studio.app, from the usual folders or wherever Spotlight knows it."""
+    bundles = [folder / "DJI Studio.app" for folder in (Path("/Applications"), Path.home() / "Applications")]
+    if not any(bundle.is_dir() for bundle in bundles):
+        try:
+            listed = subprocess.run(["/usr/bin/mdfind", f"kMDItemCFBundleIdentifier == '{desktop.BUNDLE_ID}'"],
+                                    capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            listed = ""
+        bundles = [Path(line) for line in listed.splitlines()]
+    for bundle in bundles:
+        try:
+            info = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
+        except (OSError, plistlib.InvalidFileException):
+            continue
+        if info.get("CFBundleIdentifier") != desktop.BUNDLE_ID:
+            continue
+        version = str(info.get("CFBundleShortVersionString") or "")
+        worker = bundle / "Contents" / "MacOS" / str(info.get("CFBundleExecutable"))
+        digest = sha256_file(worker) if worker.exists() else None
+        return {
+            "version": version,
+            "build": info.get("CFBundleVersion"),
+            "install_dir": str(bundle),
+            "launcher": str(bundle),
+            "worker": str(worker) if worker.exists() else None,
+            "supported": version == SUPPORTED_STUDIO_VERSION,
+            "launcher_sha256": None,  # a directory
+            "worker_sha256": digest,
+        }
+    return None
+
+
+def _windows_install() -> dict | None:
+    import winreg
     keys = [
         (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
         (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
@@ -80,11 +124,11 @@ def find_install() -> dict:
                         }
                 except OSError:
                     continue
-    return {"version": None, "install_dir": None, "launcher": None, "worker": None,
-            "supported": False, "launcher_sha256": None, "worker_sha256": None}
+    return None
 
 
 def _reg_value(key, name: str):
+    import winreg
     try:
         value, _kind = winreg.QueryValueEx(key, name)
         return value
@@ -142,10 +186,17 @@ def query_database(sql: str, parameters: tuple = ()) -> list[dict]:
         shutil.rmtree(snapshot.parent, ignore_errors=True)
 
 
+# Studio 1.2 keeps deleted drafts in a recycle bin. The Windows query stays as it was verified.
+_LIVE_DRAFTS = "" if IS_WINDOWS else "WHERE is_deleted=0"
+
+
+def drafts_by_recency() -> list[int]:
+    """Draft ids in the order of the home screen's cards."""
+    return [int(row["id"]) for row in query_database(f"SELECT id FROM project_draft_v2 {_LIVE_DRAFTS} ORDER BY modifyTime DESC")]
+
+
 def discover_drafts() -> list[dict]:
-    rows = query_database(
-        "SELECT id,name,duration,modifyTime,projectPath FROM project_draft_v2 ORDER BY id"
-    )
+    rows = query_database(f"SELECT id,name,duration,modifyTime,projectPath FROM project_draft_v2 {_LIVE_DRAFTS} ORDER BY id")
     projects = app_paths()["projects"]
     for row in rows:
         folder = projects / str(row["id"])
@@ -157,6 +208,9 @@ def discover_drafts() -> list[dict]:
 
 def _proj_files(folder: Path, attempts: int = 6) -> list[Path]:
     """List autosaved projects without racing Studio's rename-as-save cycle."""
+    package = nova.package_of(folder)
+    if package:
+        return [package]
     for attempt in range(attempts):
         found: list[tuple[float, Path]] = []
         try:
@@ -225,7 +279,11 @@ def read_draft(identifier: str | Path | None) -> DraftInfo:
     as_path = Path(raw_identifier).expanduser()
     if as_path.exists():
         resolved = as_path.resolve()
-        if resolved.is_file() and resolved.suffix.lower() == ".proj":
+        package = nova.package_of(resolved)
+        if package:
+            project_file, draft_root = package, nova.draft_folder(package)
+            draft_name = draft_root.name
+        elif resolved.is_file() and resolved.suffix.lower() == ".proj":
             project_file = resolved
             draft_root = resolved.parent
             draft_name = resolved.name
@@ -260,6 +318,8 @@ def read_draft(identifier: str | Path | None) -> DraftInfo:
 
     if project_file is None or not project_file.exists():
         raise CliError(EXIT_INPUT, "draft_unreadable", f"Draft has no readable .proj file: {draft_root}")
+    if project_file.is_dir():
+        return _read_nova_draft(project_file, draft_id, draft_name)
     try:
         raw_bytes = project_file.read_bytes()
         document = json.loads(raw_bytes.decode("utf-8-sig"))
@@ -299,17 +359,49 @@ def read_draft(identifier: str | Path | None) -> DraftInfo:
     )
 
 
+def _read_nova_draft(package: Path, draft_id: int | None, name: str | None) -> DraftInfo:
+    """A Studio 1.2 draft.
+
+    Studio 1.2 forgets the marked region when the draft is closed, so there is
+    never one to read: a draft stands for its whole timeline, and an export
+    marks the range it was asked for.
+    """
+    project = nova.read(package)
+    ticks = max((clip.start + clip.length for clip in project.clips), default=0)
+    return DraftInfo(
+        draft_id=-1 if draft_id is None else draft_id,
+        name=name or nova.draft_folder(package).name,
+        root=str(nova.draft_folder(package)),
+        project_path=str(package),
+        fingerprint=hashlib.sha256(nova.canonical(project).encode("utf-8")).hexdigest(),
+        range_enabled=ticks > 0,
+        range_in=0,
+        range_out=ticks,
+        fragments=[clip.path for clip in project.clips],
+        project_raw_sha256=hashlib.sha256(project.raw).hexdigest(),
+        timeline_ticks=ticks,
+    )
+
+
 def read_setting_export_folder() -> str | None:
+    return read_setting("key_export_folder")
+
+
+def read_setting(key: str) -> str | None:
+    """A value of Studio's settings file."""
     path = app_paths()["settings"]
     try:
         text = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return None
-    match = re.search(r"^key_export_folder=(.*)$", text, flags=re.M)
+    match = re.search(rf"^{re.escape(key)}=(.*)$", text, flags=re.M)
     return match.group(1).strip() if match else None
 
 
 def normalize_win_path(value: str | os.PathLike) -> str:
+    """A path as compared with the ones Studio records."""
+    if not IS_WINDOWS:
+        return same_name_key(Path(value))
     return str(Path(value)).replace("\\", "/").rstrip("/").casefold()
 
 
@@ -317,9 +409,13 @@ def compose_rows_for_output(output_path: str | os.PathLike) -> list[dict]:
     target = normalize_win_path(output_path)
     rows = query_database(
         "SELECT id,draftPath,outPath,firstSourcePath,state,createTime,synthesisTime,draftId,resolutionType,"
-        "composeSize,fileMD5,composeRange,exportId FROM composeList ORDER BY id"
+        f"composeSize,fileMD5,composeRange,exportId{'' if IS_WINDOWS else ',rangeStartUs,rangeEndUs'} FROM composeList ORDER BY id"
     )
     return [row for row in rows if normalize_win_path(row.get("outPath") or "") == target]
+
+
+def compose_rows_after(compose_id: int) -> list[dict]:
+    return query_database("SELECT id,outPath,state FROM composeList WHERE id>? ORDER BY id", (compose_id,))
 
 
 def max_compose_id() -> int:
@@ -341,6 +437,9 @@ def compose_task(row: dict) -> NativeTask:
 
 
 def environment_summary() -> dict:
+    if not IS_WINDOWS:
+        return desktop.environment_summary()
+    import winreg
     info: dict[str, object] = {}
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:

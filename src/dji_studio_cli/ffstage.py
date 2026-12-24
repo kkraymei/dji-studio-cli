@@ -15,8 +15,10 @@ from pathlib import Path
 
 from . import media
 from .errors import CliError, EXIT_INPUT, EXIT_TIMEOUT, EXIT_VALIDATION
+from .host import IS_MAC, rename_new
 
-ENCODERS = ("auto", "hevc_nvenc", "libx265", "h264_nvenc", "libx264")
+ENCODERS = ("auto", "hevc_nvenc", "hevc_videotoolbox", "libx265", "h264_nvenc", "h264_videotoolbox", "libx264")
+_GPU_HEVC = "hevc_videotoolbox" if IS_MAC else "hevc_nvenc"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -72,9 +74,10 @@ def hwaccel_args(source: str) -> tuple[str, ...]:
     ``-hwaccel auto`` crashes ffmpeg 9.1 on 7680x3840 HEVC here (it picks a
     decoder that cannot do that size), so a few frames are tried first. d3d11va
     is no substitute: it takes the integrated GPU, and NVENC then finds no device.
+    On a Mac there is one decoder to try.
     """
     ffmpeg = media.find_tool("ffmpeg")
-    for name in ("auto", "cuda") if ffmpeg else ():
+    for name in (("videotoolbox",) if IS_MAC else ("auto", "cuda")) if ffmpeg else ():
         try:
             result = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-hwaccel", name, "-i", source,
                                      "-map", "0:v:0", "-frames:v", "3", "-f", "null", "-"],
@@ -113,7 +116,7 @@ def encoder_works(name: str) -> bool:
     ffmpeg = media.find_tool("ffmpeg")
     if not ffmpeg:
         return False
-    pix = "p010le" if name == "hevc_nvenc" else "yuv420p"
+    pix = "p010le" if name.startswith("hevc_") else "yuv420p"
     try:
         result = subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-f", "lavfi", "-i",
                                  "color=c=black:s=256x256:r=30:d=0.2", "-pix_fmt", pix, "-c:v", name, "-f", "null", "-"],
@@ -126,11 +129,19 @@ def encoder_works(name: str) -> bool:
 def pick_encoder(requested: str) -> str:
     if requested != "auto":
         return requested
-    return "hevc_nvenc" if encoder_works("hevc_nvenc") else "libx265"
+    return _GPU_HEVC if encoder_works(_GPU_HEVC) else "libx265"
 
 
 def encoder_args(encoder: str, quality: float) -> list[str]:
     q = f"{quality:g}"
+    # VideoToolbox counts the other way, 1 to 100. These lines give the PSNR that libx265 and
+    # libx264 have at the same CRF (measured from 18 to 26 on two clips, up to 3 times the size).
+    if encoder == "hevc_videotoolbox":
+        return ["-c:v", "hevc_videotoolbox", "-q:v", f"{max(1.0, 82 - 1.15 * quality):g}",
+                "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1"]
+    if encoder == "h264_videotoolbox":
+        return ["-c:v", "h264_videotoolbox", "-q:v", f"{max(1.0, 100 - 1.75 * quality):g}",
+                "-profile:v", "high", "-pix_fmt", "yuv420p"]
     if encoder == "hevc_nvenc":
         return ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", q, "-b:v", "0",
                 "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1"]
@@ -166,7 +177,7 @@ def publish(temp: Path, output: Path, on_verified=None) -> str:
     if on_verified:
         on_verified(digest)
     try:
-        os.rename(temp, output)  # fails instead of replacing an existing file
+        rename_new(temp, output)  # fails instead of replacing an existing file
     except FileExistsError as exc:
         raise CliError(EXIT_VALIDATION, "output_exists", f"{output} appeared during the render") from exc
     return digest

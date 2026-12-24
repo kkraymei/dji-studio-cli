@@ -2,17 +2,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from . import PANORAMA_8K, PANORAMA_PRESETS, DEFAULT_PRESET, AVC_PRESET
+from . import PANORAMA_8K, PANORAMA_PRESETS, DEFAULT_PRESET, AVC_PRESET, HEVC8_PRESET
 from .errors import CliError, EXIT_VALIDATION
+from .host import rename_new, tool_directories
 
 
 def find_tool(name: str) -> str | None:
-    return shutil.which(name)
+    found = shutil.which(name)
+    if found:
+        return found
+    return next((str(folder / name) for folder in tool_directories() if os.access(folder / name, os.X_OK)), None)
 
 
 def tool_version(name: str) -> str | None:
@@ -55,7 +60,7 @@ def studio_import_path(source: Path, state_dir: Path) -> Path:
                 shutil.copyfile(source, partial)
                 if sha256_file(partial) != digest:
                     raise CliError(EXIT_VALIDATION, "m4v_copy_mismatch", "Source changed during import")
-                partial.rename(target)
+                rename_new(partial, target)
                 return target
         if target.is_symlink() or sha256_file(target) != digest:
             raise CliError(EXIT_VALIDATION, "m4v_copy_mismatch", "Studio import copy differs from original")
@@ -145,7 +150,7 @@ def validate_output(path: Path, expected_duration: float, preset: str = DEFAULT_
         raise CliError(EXIT_VALIDATION, "output_missing", f"Exported file is missing: {path}")
     if path.stat().st_size <= 0:
         raise CliError(EXIT_VALIDATION, "output_empty", f"Exported file is empty: {path}")
-    if preset not in {DEFAULT_PRESET, *PANORAMA_PRESETS, AVC_PRESET}:
+    if preset not in {DEFAULT_PRESET, *PANORAMA_PRESETS, AVC_PRESET, HEVC8_PRESET}:
         raise CliError(EXIT_VALIDATION, "preset_unverified", f"No validator is implemented for preset {preset!r}")
 
     # The container frame count is checked first (cheap rejection); the frames
@@ -168,12 +173,13 @@ def validate_output(path: Path, expected_duration: float, preset: str = DEFAULT_
     else:
         expected_width, expected_height = 3840, 2160
     avc = preset == AVC_PRESET
+    eight_bit = preset in (AVC_PRESET, HEVC8_PRESET)
     checks = {
         "codec": (video.get("codec_name"), "h264" if avc else "hevc"),
-        "profile": (video.get("profile"), "Main" if avc else "Main 10"),
+        "profile": (video.get("profile"), "Main" if eight_bit else "Main 10"),
         "width": (video.get("width"), expected_width),
         "height": (video.get("height"), expected_height),
-        "pixel_format": (video.get("pix_fmt"), "yuv420p" if avc else "yuv420p10le"),
+        "pixel_format": (video.get("pix_fmt"), "yuv420p" if eight_bit else "yuv420p10le"),
         "frame_rate": (round(parse_rate(video.get("avg_frame_rate")), 3), expected_frame_rate),
         "color_space": (video.get("color_space"), "bt709"),
         "color_transfer": (video.get("color_transfer"), "bt709"),

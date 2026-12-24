@@ -41,14 +41,14 @@ import time
 from pathlib import Path
 
 from . import audio, effects as effects_stage, level, timeline as timeline_stage
-from . import DEFAULT_PRESET, PANORAMA_8K, PANORAMA_PRESET, PANORAMA_PRESETS, AVC_PRESET
+from . import DEFAULT_PRESET, PANORAMA_PRESETS, PRESETS
 from .errors import CliError, EXIT_INPUT, EXIT_OK, EXIT_TIMEOUT, EXIT_UNSUPPORTED
+from .host import desktop, same_name_key
 from .ffstage import check_keys as _check_keys, spec_error as _spec_error
 from .models import JobResult, last_json_object
 
 SPEC_VERSION = 1
 RAW_SUFFIXES = {".osv", ".mp4", ".mov", ".m4v"}
-PRESETS = (DEFAULT_PRESET, PANORAMA_PRESET, PANORAMA_8K, AVC_PRESET)
 TOP_KEYS = {"spec_version", "name", "output_dir", "defaults", "clips", "timeline"}
 CLIP_KEYS = {"id", "source", "output", "dji", "effects", "audio", "note"}
 DEFAULT_KEYS = {"dji", "effects", "audio"}
@@ -283,7 +283,7 @@ def _file_duration(path: Path) -> float | None:
 
 def _file_fingerprint(path: Path) -> str:
     stat = path.stat()
-    return hashlib.sha256(f"{os.path.normcase(str(path))}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{same_name_key(path)}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")).hexdigest()
 
 
 def _resolve_source(clip: dict) -> dict:
@@ -652,6 +652,8 @@ def _run_export(item: dict) -> tuple[dict, int]:
     command += ["--", item["export_input"]]
     completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    from .cli import relay_screenshots
+    relay_screenshots(completed.stderr)
     payload = last_json_object(completed.stdout)
     if payload is not None:
         return payload, completed.returncode
@@ -839,8 +841,7 @@ def cmd_apply(args) -> int:
 
 def _apply(args, locks: contextlib.ExitStack) -> int:
     from . import headless
-    from .cli import FORBID_GUI_ENV, _close_test_studio, _print_json, _result_summary, gui_forbidden, studio_busy
-    from .windows import STUDIO_LOCK, exclusive, find_dji_window
+    from .cli import FORBID_GUI_ENV, _close_test_studio, _print_json, _result_summary, gui_forbidden, gui_refusal, hold_studio, studio_busy
     started = time.monotonic()
     emit = _print_json if args.json else (lambda obj: print(_human_apply(obj), flush=True))
     spec_path = Path(args.spec).expanduser()
@@ -852,8 +853,8 @@ def _apply(args, locks: contextlib.ExitStack) -> int:
         return error.exit_code
 
     # Taken before planning: two runs of one spec would render to the same files and state.
-    lock = "spec-" + _digest(os.path.normcase(str(state_path(spec_path))))
-    if not locks.enter_context(exclusive(lock)):
+    lock = "spec-" + _digest(same_name_key(state_path(spec_path)))
+    if not locks.enter_context(desktop.exclusive(lock)):
         return refuse(CliError(EXIT_UNSUPPORTED, "apply_in_progress",
                                "Another apply of this spec is still running; wait for it to finish, then run plan again"))
     try:
@@ -873,13 +874,12 @@ def _apply(args, locks: contextlib.ExitStack) -> int:
     needs_studio = plan_needs_studio(plan)
     if needs_studio and gui_forbidden() and not getattr(args, "headless", False) and not headless.is_child():
         return refuse(CliError(EXIT_UNSUPPORTED, "gui_forbidden",
-                               f"{FORBID_GUI_ENV}=1 forbids the GUI mode, which uses your mouse, keyboard and "
-                               "clipboard, and this plan runs DJI Studio. Add --headless (MCP: headless=true)."),
+                               f"{gui_refusal()} This plan runs DJI Studio."),
                       plan_hash=plan["plan_hash"])
-    if needs_studio and not locks.enter_context(exclusive(STUDIO_LOCK)):
+    if needs_studio and not locks.enter_context(hold_studio()):
         return refuse(studio_busy(), plan_hash=plan["plan_hash"])
     resuming = any(item.get("resume") for item in run)
-    if needs_studio and find_dji_window() and not resuming:
+    if needs_studio and desktop.find_dji_window() and not resuming:
         return refuse(CliError(EXIT_UNSUPPORTED, "studio_must_be_closed",
                                "Close DJI Studio before apply; it opens and closes Studio for each clip"))
     state = read_state(spec_path)

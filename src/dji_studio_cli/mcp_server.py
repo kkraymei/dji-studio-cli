@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from . import AVC_PRESET, DEFAULT_PRESET, PANORAMA_PRESET, PANORAMA_8K, __version__
+from . import DEFAULT_PRESET, PRESETS, __version__
 
 
 JSONRPC_VERSION = "2.0"
@@ -35,7 +35,6 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
-PRESETS = (DEFAULT_PRESET, PANORAMA_PRESET, PANORAMA_8K, AVC_PRESET)
 LONG_RUNNING_TOOLS = frozenset({"create-draft", "export", "batch", "apply"})
 # The server forbids the CLI's GUI mode (real mouse/keyboard/clipboard) for
 # every call unless it was started with this variable set to 1.
@@ -65,7 +64,10 @@ _PRESET = {
 _HEADLESS = {
     "type": "boolean",
     "default": True,
-    "description": "Run DJI Studio on a private hidden desktop driven by window messages, without using the user's mouse, keyboard, foreground or clipboard (default). Studio must not be open on the user's desktop. false is refused unless the server runs with DJI_MCP_ALLOW_GUI=1.",
+    "description": (
+        "Run DJI Studio on a private hidden desktop driven by window messages, without using the user's mouse, keyboard, foreground or clipboard (default). Studio must not be open on the user's desktop. false is refused unless the server runs with DJI_MCP_ALLOW_GUI=1."
+        if sys.platform != "darwin" else
+        "Run DJI Studio on a private virtual display, without using the user's keyboard, foreground or clipboard; the pointer is borrowed for about a tenth of a second per click in Studio's dialogs, only while the mouse rests (default). The screen must be unlocked and Studio must not be open. false is refused unless the server runs with DJI_MCP_ALLOW_GUI=1."),
 }
 
 _SPEC = {

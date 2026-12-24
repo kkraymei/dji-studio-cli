@@ -3,7 +3,7 @@
 A spec's ``timeline`` lists pieces of clips (``clip``, optional ``in``/``out``
 seconds and a ``remove_silence`` rule). The result is
 
-* ``output``: a rendered MP4 (re-encoded; NVENC HEVC when available), and/or
+* ``output``: a rendered MP4 (re-encoded; HEVC on the GPU when available), and/or
 * ``xml``: an FCP7 XML (xmeml v4) sequence that Premiere Pro, Resolve and
   Final Cut import, referencing the clip files with the same cuts, so the
   rough cut can be refined in an editor without re-rendering anything.
@@ -12,6 +12,7 @@ ffmpeg only; no window, mouse or clipboard is involved.
 """
 from __future__ import annotations
 
+import os
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -238,13 +239,14 @@ def xml_references_only(xml_path: str, files) -> bool:
     """
     known = {unquote(path_url(path)).casefold() for path in files}
     prefix = "file://localhost/"
+    root = Path("" if os.name == "nt" else "/")  # path_url drops the leading slash
 
     def is_known(url: str) -> bool:
         url = unquote(url)
         if url.casefold() in known:
             return True
-        # The same file under a directory's earlier name, which a junction keeps.
-        return url.startswith(prefix) and unquote(path_url(Path(url[len(prefix):]).resolve())).casefold() in known
+        # The same file under a directory's earlier name, which a junction or symlink keeps.
+        return url.startswith(prefix) and unquote(path_url((root / url[len(prefix):]).resolve())).casefold() in known
     try:
         used = [el.text or "" for el in ET.parse(xml_path).iter("pathurl")]
     except (OSError, ET.ParseError):
