@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import PANORAMA_8K, PANORAMA_PRESETS, DEFAULT_PRESET, PANORAMA_PRESET, AVC_PRESET, SUPPORTED_STUDIO_VERSION, __version__
+from . import PANORAMA_8K, PANORAMA_PRESETS, DEFAULT_PRESET, PANORAMA_PRESET, AVC_PRESET, EIGHT_BIT_PRESET, PRESETS, SUPPORTED_STUDIO_VERSION, __version__
 from .draft_verify import verify_draft
 from .backend import StudioGuiBackend
 from .core import Ledger, execute_job, job_identity, prepare_job
@@ -19,8 +19,12 @@ from .errors import (
 )
 from .models import JobResult, JobSpec, last_json_object
 from . import headless, media, studio
-from .windows import (STUDIO_LOCK, close_window, desktop_report, exclusive, find_dji_window, keep_awake,
-                      studio_windows_by_desktop, window_process_path)
+from .host import IS_MAC, desktop as platform
+
+STUDIO_LOCK, exclusive, keep_awake = platform.STUDIO_LOCK, platform.exclusive, platform.keep_awake
+close_window, find_dji_window = platform.close_window, platform.find_dji_window
+desktop_report, studio_windows_by_desktop = platform.desktop_report, platform.studio_windows_by_desktop
+window_process_path = platform.window_process_path
 
 
 FORBID_GUI_ENV = "DJI_CLI_FORBID_GUI"
@@ -31,6 +35,32 @@ GUI_COMMANDS = frozenset({"export", "batch", "create-draft", "apply"})
 
 def gui_forbidden() -> bool:
     return os.environ.get(FORBID_GUI_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def gui_refusal() -> str:
+    return (f"{FORBID_GUI_ENV}=1 forbids the GUI mode, which uses your mouse, keyboard and {'foreground' if IS_MAC else 'clipboard'}. "
+            "Add --headless (MCP: headless=true).")
+
+
+STUDIO_HELD_ENV = "DJI_CLI_STUDIO_HELD"  # set for the export commands that batch and apply start themselves
+
+
+@contextlib.contextmanager
+def hold_studio():
+    """Yield True while this command alone may drive Studio (see :func:`_run` for who asks)."""
+    with exclusive(STUDIO_LOCK) as free:
+        if not free or not IS_MAC:
+            yield free
+            return
+        before = os.environ.get(STUDIO_HELD_ENV)
+        os.environ[STUDIO_HELD_ENV] = "1"
+        try:
+            yield True
+        finally:
+            if before is None:
+                os.environ.pop(STUDIO_HELD_ENV, None)
+            else:
+                os.environ[STUDIO_HELD_ENV] = before
 
 
 def parse_range(value: str | None) -> tuple[int, int] | None:
@@ -155,27 +185,58 @@ def cmd_doctor(args) -> int:
         "drafts_error": draft_error,
         "environment": studio.environment_summary(),
     }
+    if IS_MAC:
+        _describe_mac(report)
     if args.json:
         _print_json(report)
     else:
         print(f"dji-studio {__version__}: {report['status']}")
         print(f"Studio {install.get('version')}: {install.get('worker')}")
-        print("Backend: dji-studio-gui (default mode needs a visible, unlocked desktop; "
-              f"--headless runs Studio on WinSta0\\{headless.DESKTOP_NAME} without user input)")
+        print("Backend: dji-studio-gui " + (
+              "(uses the mouse, keyboard and foreground while it works in Studio, not while encoding; "
+              "--headless keeps Studio on a private display)" if IS_MAC else
+              "(default mode needs a visible, unlocked desktop; "
+              f"--headless runs Studio on WinSta0\\{headless.DESKTOP_NAME} without user input)"))
         print(f"Tools: ffmpeg={'ok' if ffmpeg else 'missing'}, ffprobe={'ok' if ffprobe else 'missing'}")
-        print(f"Desktop: {desktop['width']}x{desktop['height']} @ {desktop['scale_percent']}%, "
-              f"{'verified' if desktop['verified'] else 'NOT the verified 3840x2160 @ 250% layout'}, "
-              f"{'unlocked' if desktop['interactive'] else 'LOCKED'}")
+        if IS_MAC:
+            granted = desktop["permissions"]
+            print(f"Desktop: {desktop['width']}x{desktop['height']} points, {'unlocked' if desktop['interactive'] else 'LOCKED'}; "
+                  + ", ".join(f"{name.replace('_', ' ')} {'allowed' if ok else 'NOT ALLOWED'}" for name, ok in granted.items()))
+        else:
+            print(f"Desktop: {desktop['width']}x{desktop['height']} @ {desktop['scale_percent']}%, "
+                  f"{'verified' if desktop['verified'] else 'NOT the verified 3840x2160 @ 250% layout'}, "
+                  f"{'unlocked' if desktop['interactive'] else 'LOCKED'}")
         print(f"Drafts: " + (", ".join(f"{d['name']} (#{d['id']})" for d in drafts) or "none"))
     return EXIT_OK if supported else EXIT_UNSUPPORTED
 
 
+def _describe_mac(report: dict) -> None:
+    """What differs on macOS in the doctor report."""
+    report["backend"]["modes"]["headless"].update(
+        requires_unlocked_desktop=True,
+        borrows_pointer="for about a tenth of a second per click in Studio's dialogs, only while the mouse rests")
+    report["backend"]["requires_permissions"] = ["accessibility", "screen_recording"]
+    report["backend"]["accepts"][0] = "registered drafts (id, name or folder), optionally with --range (default: the whole timeline)"
+    report["presets"].pop(AVC_PRESET)
+    report["presets"][EIGHT_BIT_PRESET] = {
+        "verified": True, "input": "8-bit sources, for which Studio cannot switch to 10 bits",
+        "output": {"container": "mp4", "video": "HEVC Main 4K60 8-bit", "color": "SDR Rec.709", "audio": "AAC stereo 48kHz"}}
+    report["headless"] = {"available": True, "flag": "--headless", "desktop": "a private virtual display",
+                          "requires_unlocked_desktop": True}
+
+
 def _validate_preset(value: str) -> None:
-    if value not in {DEFAULT_PRESET, *PANORAMA_PRESETS, AVC_PRESET}:
-        raise CliError(EXIT_INPUT, "preset_unsupported", f"Unverified preset {value!r}; supported presets are {DEFAULT_PRESET!r}, {PANORAMA_PRESET!r}, {PANORAMA_8K!r} and {AVC_PRESET!r}")
+    if IS_MAC and value == AVC_PRESET:
+        raise CliError(EXIT_INPUT, "preset_unsupported",
+                       f"DJI Studio on macOS writes 8-bit material as HEVC, never H.264; use {EIGHT_BIT_PRESET!r}")
+    if value not in PRESETS:
+        raise CliError(EXIT_INPUT, "preset_unsupported", f"Unverified preset {value!r}; supported presets are {', '.join(map(repr, PRESETS))}")
 
 
 def _build_backend() -> StudioGuiBackend:
+    if IS_MAC:
+        from .macbackend import MacStudioBackend
+        return MacStudioBackend()
     return StudioGuiBackend()
 
 
@@ -422,6 +483,8 @@ def _manifest_batch_items(manifest: Path, output_dir: Path, preset: str, backend
 
 def _close_test_studio(wait_seconds: float = 7.0) -> bool:
     """Close Studio's main window by message; never sends keys to the foreground."""
+    if IS_MAC:
+        return platform.quit_studio(wait_seconds)
     found = find_dji_window()
     if not found:
         return True
@@ -435,6 +498,13 @@ def _close_test_studio(wait_seconds: float = 7.0) -> bool:
             return True
         time.sleep(0.25)
     return False
+
+
+def relay_screenshots(stderr: str | None) -> None:
+    """Pass on where an export child on macOS saved pictures of what went wrong."""
+    for line in (stderr or "").splitlines() if IS_MAC else ():
+        if line.startswith("Studio screenshot saved to "):
+            print(line, file=sys.stderr, flush=True)
 
 
 def _run_raw_batch(source: Path, output_dir: Path, args) -> int:
@@ -501,6 +571,7 @@ def _run_raw_batch(source: Path, output_dir: Path, args) -> int:
         child_started = time.monotonic()
         completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                    env={**os.environ, "DJI_CLI_BATCH_SOURCE": str(source)})
+        relay_screenshots(getattr(completed, "stderr", None))
         payload = last_json_object(completed.stdout)
         if payload is None:
             error = CliError(EXIT_EXPORT, "raw_batch_child_failed", (completed.stderr or "raw export child failed").strip()[:500])
@@ -586,6 +657,11 @@ def format_batch_human(obj: dict) -> str:
     return f"{obj.get('job_id')}: {obj.get('status')} [{error.get('code', 'error')}] {error.get('message', '')}"
 
 
+HEADLESS_HELP = ("run Studio on a private virtual display; never uses your keyboard, foreground or clipboard, and the pointer "
+                 "only for a tenth of a second per click in Studio's dialogs, while your mouse rests" if IS_MAC else
+                 "run Studio on a private hidden desktop driven by window messages; never uses your mouse, keyboard, foreground or clipboard")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dji-studio", description="Drive the locally installed DJI Studio with verified presets and machine-readable results.")
     parser.add_argument("--version", action="version", version=f"dji-studio {__version__}")
@@ -603,7 +679,7 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--timeout", type=float, default=900.0, help="overall timeout in seconds")
     export.add_argument("--resume", action="store_true", help="verify/reconcile an earlier job for this exact target")
     export.add_argument("--json", action="store_true")
-    export.add_argument("--headless", action="store_true", help="run Studio on a private hidden desktop driven by window messages; never uses your mouse, keyboard, foreground or clipboard")
+    export.add_argument("--headless", action="store_true", help=HEADLESS_HELP)
     export.set_defaults(func=cmd_export)
 
     verify = sub.add_parser("verify-draft", help="check a saved .proj against ordered source files without opening Studio")
@@ -616,7 +692,7 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("materials", nargs="+", help="original video paths (.OSV/.MP4/.MOV/.M4V), appended in the given order")
     create.add_argument("--timeout", type=float, default=240.0, help="GUI creation timeout in seconds")
     create.add_argument("--json", action="store_true")
-    create.add_argument("--headless", action="store_true", help="run Studio on a private hidden desktop driven by window messages; never uses your mouse, keyboard, foreground or clipboard")
+    create.add_argument("--headless", action="store_true", help=HEADLESS_HELP)
     create.set_defaults(func=cmd_create_draft)
 
     batch = sub.add_parser("batch", help="serially export a JSON manifest of prepared drafts or export a raw material directory")
@@ -627,7 +703,7 @@ def build_parser() -> argparse.ArgumentParser:
     batch.add_argument("--range", help="optional START:END override for manifest jobs")
     batch.add_argument("--timeout", type=float, default=900.0, help="per-item timeout in seconds")
     batch.add_argument("--json", action="store_true")
-    batch.add_argument("--headless", action="store_true", help="run Studio on a private hidden desktop driven by window messages; never uses your mouse, keyboard, foreground or clipboard")
+    batch.add_argument("--headless", action="store_true", help=HEADLESS_HELP)
     batch.set_defaults(func=cmd_batch)
 
     from . import workflow
@@ -653,7 +729,7 @@ def build_parser() -> argparse.ArgumentParser:
     apply.add_argument("spec", help="workflow spec (UTF-8 JSON)")
     apply.add_argument("--approve", required=True, help="plan_hash (or its first 12+ characters) from an approved plan")
     apply.add_argument("--json", action="store_true")
-    apply.add_argument("--headless", action="store_true", help="run Studio on a private hidden desktop driven by window messages; never uses your mouse, keyboard, foreground or clipboard")
+    apply.add_argument("--headless", action="store_true", help=HEADLESS_HELP)
     apply.set_defaults(func=workflow.cmd_apply)
 
     outputs = sub.add_parser("outputs", help="read-only: one JSON object with the spec's current output files (outputs[], xml[]), for piping to other CLIs such as 'adobe pr import --files -'")
@@ -678,8 +754,7 @@ def main(argv: list[str] | None = None) -> int:
     # never opens Studio and needs no --headless.
     if args.command in GUI_COMMANDS - {"apply"} and not getattr(args, "headless", False) and not headless.is_child() and gui_forbidden():
         error = CliError(EXIT_UNSUPPORTED, "gui_forbidden",
-                         f"{FORBID_GUI_ENV}=1 forbids the GUI mode, which uses your mouse, keyboard and clipboard. "
-                         "Add --headless (MCP: headless=true).")
+                         gui_refusal())
         if getattr(args, "json", False):
             _print_json(_error_result(error, input_value=getattr(args, "input", None) or getattr(args, "source", None) or getattr(args, "spec", None)).public())
             if args.command in {"batch", "apply"}:
@@ -702,10 +777,14 @@ def _run(args, raw_argv: list[str]) -> int:
         # Refuse here, before the cleanup below: it would close the Studio the
         # other command is using. That command's own exports run without
         # --headless, so they do not meet this lock.
-        with exclusive(STUDIO_LOCK) as free:
+        with hold_studio() as free:
             if not free:
                 return headless.refuse(raw_argv, studio_busy())
             return _run_command(args)
+    if IS_MAC and args.command in GUI_COMMANDS - {"apply"} and STUDIO_HELD_ENV not in os.environ:
+        # apply takes the lock itself, once it knows that its plan needs Studio.
+        with hold_studio() as free:
+            return _run_command(args) if free else headless.refuse(raw_argv, studio_busy())
     return _run_command(args)
 
 

@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 from typing import Any, NoReturn
 
+from . import nova
 from .errors import CliError, EXIT_INPUT, EXIT_VALIDATION
+from .host import same_name_key
 
 
 TICKS_PER_SECOND = 30_000
@@ -33,7 +35,7 @@ def _resolve(value: str | os.PathLike[str], base: Path | None = None) -> Path:
 
 
 def _path_key(path: Path) -> str:
-    return os.path.normcase(os.path.normpath(str(path)))
+    return same_name_key(os.path.normpath(str(path)))
 
 
 def _require_int(container: dict[str, Any], key: str, index: int, minimum: int, label: str | None = None) -> int:
@@ -48,37 +50,7 @@ def _require_int(container: dict[str, Any], key: str, index: int, minimum: int, 
     return value
 
 
-def verify_draft(project: Path, sources: list[Path]) -> dict:
-    """Read and verify a DJI Studio project's primary video timeline.
-
-    The project file and all sources are treated as read-only inputs. Every
-    rejected input or inconsistent project raises :class:`CliError`.
-    """
-
-    try:
-        project_candidate = Path(project).expanduser()
-    except TypeError:
-        _fail(EXIT_INPUT, "draft_unreadable", f"Invalid project path: {project!r}")
-    if project_candidate.suffix.casefold() != ".proj":
-        _fail(EXIT_INPUT, "draft_unreadable", f"Project must be a .proj file: {project_candidate}")
-    try:
-        project_path = project_candidate.resolve(strict=False)
-    except (OSError, RuntimeError, ValueError) as exc:
-        _fail(EXIT_INPUT, "draft_unreadable", f"Cannot resolve project path: {exc}")
-    if not project_path.is_file():
-        _fail(EXIT_INPUT, "draft_unreadable", f"Project file is missing: {project_path}")
-
-    try:
-        raw_project = project_path.read_bytes()
-    except OSError as exc:
-        _fail(EXIT_INPUT, "draft_unreadable", f"Project file is unreadable: {exc}")
-    try:
-        document = json.loads(raw_project.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        _fail(EXIT_INPUT, "draft_corrupt", f"Project JSON is unreadable: {exc}")
-    if not isinstance(document, dict):
-        _fail(EXIT_INPUT, "draft_corrupt", "Project JSON root must be an object")
-
+def _expected_sources(sources: list[Path]) -> list[Path]:
     if not isinstance(sources, list) or not sources:
         _fail(EXIT_INPUT, "materials_required", "At least one expected source file is required")
     expected_sources: list[Path] = []
@@ -100,6 +72,44 @@ def verify_draft(project: Path, sources: list[Path]) -> dict:
                 path=str(resolved),
             )
         expected_sources.append(resolved)
+    return expected_sources
+
+
+def verify_draft(project: Path, sources: list[Path]) -> dict:
+    """Read and verify a DJI Studio project's primary video timeline.
+
+    The project file and all sources are treated as read-only inputs. Every
+    rejected input or inconsistent project raises :class:`CliError`.
+    """
+
+    try:
+        project_candidate = Path(project).expanduser()
+    except TypeError:
+        _fail(EXIT_INPUT, "draft_unreadable", f"Invalid project path: {project!r}")
+    package = nova.package_of(project_candidate)
+    if package:
+        return _verify_nova(package.resolve(), _expected_sources(sources))
+    if project_candidate.suffix.casefold() != ".proj":
+        _fail(EXIT_INPUT, "draft_unreadable", f"Project must be a .proj file: {project_candidate}")
+    try:
+        project_path = project_candidate.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        _fail(EXIT_INPUT, "draft_unreadable", f"Cannot resolve project path: {exc}")
+    if not project_path.is_file():
+        _fail(EXIT_INPUT, "draft_unreadable", f"Project file is missing: {project_path}")
+
+    try:
+        raw_project = project_path.read_bytes()
+    except OSError as exc:
+        _fail(EXIT_INPUT, "draft_unreadable", f"Project file is unreadable: {exc}")
+    try:
+        document = json.loads(raw_project.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _fail(EXIT_INPUT, "draft_corrupt", f"Project JSON is unreadable: {exc}")
+    if not isinstance(document, dict):
+        _fail(EXIT_INPUT, "draft_corrupt", "Project JSON root must be an object")
+
+    expected_sources = _expected_sources(sources)
 
     video = document.get("video")
     if not isinstance(video, dict):
@@ -308,4 +318,55 @@ def verify_draft(project: Path, sources: list[Path]) -> dict:
             "contiguous": True,
             "integrity": True,
         },
+    }
+
+
+def _verify_nova(package: Path, expected_sources: list[Path]) -> dict:
+    """The same checks on a Studio 1.2 draft (see :mod:`nova`)."""
+    project = nova.read(package)
+    if not project.clips:
+        _fail(EXIT_VALIDATION, "timeline_empty", "Primary video timeline has no clips")
+    if len(project.clips) != len(expected_sources):
+        _fail(EXIT_VALIDATION, "timeline_count_mismatch",
+              f"Primary timeline has {len(project.clips)} clip(s); expected {len(expected_sources)}",
+              expected=len(expected_sources), actual=len(project.clips))
+    sizes = {_path_key(_resolve(path)): size for path, size in nova.imported_sizes(package).items()}
+    actual_sources = [_resolve(clip.path) for clip in project.clips]
+    cursor = 0
+    timeline: list[dict[str, Any]] = []
+    for index, (clip, source) in enumerate(zip(project.clips, actual_sources)):
+        if not source.is_file():
+            _fail(EXIT_VALIDATION, "source_missing", f"Fragment {index} source is missing: {source}", index=index,
+                  path=str(source), project_path=clip.path)
+        size, noted = source.stat().st_size, sizes.get(_path_key(source))
+        if size <= 0 or size != noted:
+            _integrity(f"Fragment {index} source size {size} does not match the imported size {noted}", index=index,
+                       path=str(source), actual_size=size, expected_size=noted)
+        # The source range runs on to the end of the audio, up to a few frames past the picture.
+        if clip.length < 1 or clip.speed <= 0 or clip.source_length < round(clip.length * clip.speed) - 1:
+            _integrity(f"Fragment {index} length {clip.length} is not covered by its source range {clip.source_length}",
+                       index=index, length=clip.length, source_length=clip.source_length)
+        if clip.start != cursor:
+            gap = clip.start > cursor
+            _fail(EXIT_VALIDATION, "timeline_gap" if gap else "timeline_overlap",
+                  f"Timeline {'gap before' if gap else 'overlap at'} fragment {index}: expected tick {cursor}, found {clip.start}",
+                  index=index, expected_start_tick=cursor, actual_start_tick=clip.start)
+        timeline.append({
+            "index": index, "path": str(source), "project_path": clip.path,
+            "start_tick": clip.start, "end_tick": clip.start + clip.length, "length_ticks": clip.length,
+            "start_seconds": clip.start / TICKS_PER_SECOND, "duration_seconds": clip.length / TICKS_PER_SECOND,
+            "source_in_tick": clip.source_start, "source_out_tick": clip.source_start + clip.source_length - 1,
+            "source_duration_ticks": clip.source_length, "size_bytes": size, "checksum": clip.checksum,
+        })
+        cursor += clip.length
+    if [_path_key(path) for path in actual_sources] != [_path_key(path) for path in expected_sources]:
+        _fail(EXIT_VALIDATION, "timeline_order_mismatch",
+              "Primary timeline source paths do not match the requested source order",
+              expected=[str(path) for path in expected_sources], actual=[str(path) for path in actual_sources])
+    return {
+        "ok": True, "project": str(package), "project_sha256": hashlib.sha256(project.raw).hexdigest(),
+        "project_size_bytes": len(project.raw), "tick_rate": TICKS_PER_SECOND, "clip_count": len(timeline),
+        "total_ticks": cursor, "total_seconds": cursor / TICKS_PER_SECOND,
+        "source_paths": [str(path) for path in actual_sources], "timeline": timeline,
+        "checks": {"timeline_order": True, "source_paths": True, "contiguous": True, "integrity": True},
     }

@@ -5,16 +5,21 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import PANORAMA_8K, PANORAMA_PRESETS, studio
+from . import PANORAMA_8K, PANORAMA_PRESETS, SUPPORTED_STUDIO_VERSION, studio
 from .draft_verify import verify_draft
 from .errors import CliError, EXIT_EXPORT, EXIT_INPUT, EXIT_TIMEOUT, EXIT_UNSUPPORTED
 from .models import DraftInfo, JobSpec, NativeTask
-from .windows import (
-    WindowRect, activate_window, click, drag_slow, find_dji_window, paste_text,
-    pixel_rgb, press, repeat_key, wait_until, window_process_path, import_dialog, list_visible_windows, submit_import_dialog,
-    defer_studio_update, native_dialog, wheel, move, set_input_target, input_desktop_available,
-    message_mode, studio_windows_by_desktop, current_desktop_name, window_pixels,
-)
+from .host import IS_WINDOWS
+if IS_WINDOWS:
+    from .windows import (
+        WindowRect, activate_window, click, drag_slow, find_dji_window, paste_text,
+        pixel_rgb, press, repeat_key, wait_until, window_process_path, import_dialog, list_visible_windows, submit_import_dialog,
+        defer_studio_update, native_dialog, wheel, move, set_input_target, input_desktop_available,
+        message_mode, studio_windows_by_desktop, current_desktop_name, window_pixels,
+    )
+else:
+    # macbackend replaces everything that touches the window; what it inherits needs only these.
+    from .macos import WindowRect, find_dji_window, studio_windows_by_desktop, wait_until
 
 # Coordinates were recorded on the verified 3840x2160 desktop. They are
 # expressed relative to the Studio window so moving the window does not break
@@ -158,7 +163,7 @@ class StudioGuiBackend:
             raise CliError(
                 EXIT_UNSUPPORTED,
                 "studio_version_unsupported",
-                f"DJI Studio {self.install.get('version')!r} is not verified; tested version is 1.0.0.25947",
+                f"DJI Studio {self.install.get('version')!r} is not verified; tested version is {SUPPORTED_STUDIO_VERSION}",
             )
         if not self.install.get("worker"):
             raise CliError(EXIT_UNSUPPORTED, "studio_missing", "DJI Studio worker executable was not found")
