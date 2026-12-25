@@ -2,7 +2,7 @@
 
 import sys
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 # The builds whose window layout was verified; Windows and macOS number them differently.
 SUPPORTED_STUDIO_VERSION = "1.2.45" if sys.platform == "darwin" else "1.0.0.25947"
 DEFAULT_PRESET = "draft-video-4k60-high-sdr"
