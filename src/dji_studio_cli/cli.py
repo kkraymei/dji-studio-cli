@@ -18,7 +18,7 @@ from .errors import (
     EXIT_UNSUPPORTED,
 )
 from .models import JobResult, JobSpec, last_json_object
-from . import headless, media, studio
+from . import headless, media, studio, updater
 from .host import IS_MAC, desktop as platform
 
 STUDIO_LOCK, exclusive, keep_awake = platform.STUDIO_LOCK, platform.exclusive, platform.keep_awake
@@ -84,6 +84,29 @@ def parse_range(value: str | None) -> tuple[int, int] | None:
 
 def _print_json(value: dict) -> None:
     print(json.dumps(value, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
+def _update_error(args, code: str, message: str) -> int:
+    if getattr(args, "json", False):
+        _print_json({"status": "error", "error": {"code": code, "message": message}})
+    else:
+        print(f"error [{code}]: {message}", file=sys.stderr)
+    return EXIT_UNSUPPORTED
+
+
+def cmd_update(args) -> int:
+    try:
+        return updater.run_update(
+            __version__,
+            mode=getattr(args, "update_mode", None),
+            json_output=getattr(args, "json", False),
+            yes=getattr(args, "yes", False),
+        )
+    except updater.UpdateUnavailable as exc:
+        return _update_error(args, "update_helper_missing", str(exc))
+    except OSError as exc:
+        return _update_error(args, "update_launch_failed",
+                             f"could not launch {updater.UPDATE_SCRIPT_NAME}: {exc}")
 
 
 def _error_result(error: CliError, backend: str = "dji-studio-gui", input_value=None, output=None, version=None, elapsed_ms: int = 0) -> JobResult:
@@ -662,8 +685,21 @@ HEADLESS_HELP = ("run Studio on a private virtual display; never uses your keybo
                  "run Studio on a private hidden desktop driven by window messages; never uses your mouse, keyboard, foreground or clipboard")
 
 
+UPDATE_HELP_EPILOG = (
+    "更新:\n"
+    "  dji-studio update [--check | --rollback | --auto] [--json] [--yes]\n"
+    "  默认执行升级；共享更新器 creative_update.py 与说明 UPDATE.md 位于安装根目录。\n"
+    f"  设置 {updater.AUTO_CHECK_ENV}=1 后，交互式运行会静默检查，并只在 stderr 提醒（0/false/no/off 关闭）。"
+)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="dji-studio", description="Drive the locally installed DJI Studio with verified presets and machine-readable results.")
+    parser = argparse.ArgumentParser(
+        prog="dji-studio",
+        description="Drive the locally installed DJI Studio with verified presets and machine-readable results.",
+        epilog=UPDATE_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--version", action="version", version=f"dji-studio {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -736,6 +772,30 @@ def build_parser() -> argparse.ArgumentParser:
     outputs.add_argument("spec", help="workflow spec (UTF-8 JSON)")
     outputs.add_argument("--json", action="store_true", help="accepted for symmetry; output is always JSON")
     outputs.set_defaults(func=workflow.cmd_outputs)
+
+    update = sub.add_parser(
+        "update",
+        help="check for, install, or roll back CLI updates",
+        description=f"Run the shared updater for project {updater.PROJECT_ID!r} at CLI version {__version__}.",
+        epilog=(
+            f"Default action: upgrade. Calls {updater.UPDATE_SCRIPT_NAME} in the installation root with "
+            f"project {updater.PROJECT_ID!r} and version {__version__!r}.\n"
+            f"Set {updater.AUTO_CHECK_ENV}=1 to enable a quiet interactive check before ordinary commands "
+            "(0/false/no/off disable it); automatic reminders use stderr only. "
+            "See UPDATE.md for release and rollback details."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    update_mode = update.add_mutually_exclusive_group()
+    update_mode.add_argument("--check", dest="update_mode", action="store_const", const="check",
+                             help="check for an available update without installing it")
+    update_mode.add_argument("--rollback", dest="update_mode", action="store_const", const="rollback",
+                             help="roll back to the previous installed version")
+    update_mode.add_argument("--auto", dest="update_mode", action="store_const", const="auto",
+                             help="run silently, passing reminders only to stderr")
+    update.add_argument("--json", action="store_true", help="use the updater's machine-readable JSON output")
+    update.add_argument("--yes", action="store_true", help="confirm the selected action without prompting")
+    update.set_defaults(func=cmd_update, update_mode=None)
     return parser
 
 
@@ -750,6 +810,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(raw_argv)
+    # Automatic checks are opt-in, interactive-only, quiet, and non-fatal.
+    updater.maybe_auto_check(args.command, __version__)
     # apply decides itself (workflow.cmd_apply): a plan with only ffmpeg stages
     # never opens Studio and needs no --headless.
     if args.command in GUI_COMMANDS - {"apply"} and not getattr(args, "headless", False) and not headless.is_child() and gui_forbidden():
