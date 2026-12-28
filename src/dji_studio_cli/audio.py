@@ -158,10 +158,39 @@ def measure_output(path: Path, timeout: float) -> dict:
     text = _run(["-hide_banner", "-nostdin", "-nostats", "-v", "info", "-xerror", "-i", str(path),
                  "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"],
                 timeout, "output audio decode")
+    return _loudness_summary(text)
+
+
+def _loudness_summary(text: str) -> dict:
     found_i, found_peak = _EBU_I.findall(text), _EBU_PEAK.findall(text)
     as_float = lambda v: None if v == "-inf" else float(v)
     return {"integrated_lufs": as_float(found_i[-1]) if found_i else None,
             "true_peak_dbfs": as_float(found_peak[-1]) if found_peak else None}
+
+
+def measure_segments(path: Path, segments: list[list[float]], timeout: float) -> dict:
+    """Measure concatenated selected audio, not the entire source or a final render.
+
+    Trim by time after decoding and reset timestamps independently. The
+    measured stream includes no discarded intervals, external mix or fades.
+    """
+    if not segments:
+        raise CliError(EXIT_INPUT, "loudness_no_segments", "At least one selected audio interval is required")
+    filters, labels = [], [f"[a{i}]" for i in range(len(segments))]
+    if len(segments) > 1:
+        filters.append(f"[0:a:0]asplit={len(segments)}" + "".join(f"[s{i}]" for i in range(len(segments))))
+    for i, (start, end) in enumerate(segments):
+        src = f"[s{i}]" if len(segments) > 1 else "[0:a:0]"
+        filters.append(f"{src}atrim=start={start:.6f}:end={end:.6f},asetpts=PTS-STARTPTS{labels[i]}")
+    joined = labels[0]
+    if len(segments) > 1:
+        filters.append("".join(labels) + f"concat=n={len(segments)}:v=0:a=1[joined]")
+        joined = "[joined]"
+    filters.append(f"{joined}ebur128=peak=true:framelog=quiet[measured]")
+    log = _run(["-hide_banner", "-nostdin", "-nostats", "-v", "info", "-xerror", "-i", str(path),
+                "-filter_complex", ";".join(filters), "-map", "[measured]", "-f", "null", "-"],
+               timeout, "selected audio loudness")
+    return _loudness_summary(log)
 
 
 def _streams(info: dict, kind: str) -> list[dict]:
@@ -220,6 +249,9 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
         if normalization == "dynamic":
             warnings.append("loudnorm used dynamic mode: the target needed more than a linear gain within the "
                             "true-peak limit")
+        peak = loudness["true_peak_dbfs"]
+        if peak is not None and peak >= 0:
+            warnings.append(f"measured true peak {peak:g} dBTP reaches or exceeds 0 dBTP on the full processed clip")
         target = params["loudness"]
         within = None
         if target and loudness["integrated_lufs"] is not None:
@@ -228,7 +260,7 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
                 warnings.append(f"integrated loudness {loudness['integrated_lufs']:g} LUFS is more than "
                                 f"{LOUDNESS_TOLERANCE_LU:g} LU from the {target['integrated_lufs']:g} LUFS target")
         if target and loudness["true_peak_dbfs"] is not None and loudness["true_peak_dbfs"] > target["true_peak_db"] + 0.5:
-            warnings.append(f"true peak {loudness['true_peak_dbfs']:g} dBFS is above the {target['true_peak_db']:g} dB limit")
+            warnings.append(f"true peak {loudness['true_peak_dbfs']:g} dBTP is above the {target['true_peak_db']:g} dBTP limit")
         if failures:
             raise CliError(EXIT_VALIDATION, "audio_validation_failed", "; ".join(failures))
         digest = ffstage.publish(temp, output, on_verified)
@@ -239,6 +271,6 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
         "filter_chain": chain, "source_loudness": (
             {"integrated_lufs": float(measured["input_i"]), "true_peak_dbfs": float(measured["input_tp"]),
              "lra": float(measured["input_lra"])} if measured else None),
-        "output_loudness": loudness, "loudness_within_tolerance": within, "normalization_type": normalization,
+        "output_loudness_scope": "full_processed_clip", "output_loudness": loudness, "loudness_within_tolerance": within, "normalization_type": normalization,
         "warnings": warnings, "elapsed_ms": round((time.monotonic() - started) * 1000),
     }

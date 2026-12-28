@@ -131,10 +131,24 @@ def list_visible_windows() -> list[tuple[int, int, str, str, WindowRect]]:
 
 
 def find_dji_window() -> tuple[int, WindowRect] | None:
-    for hwnd, _pid, title, css_class, rect in list_visible_windows():
-        if css_class.startswith("Qt") and "DJI Studio" in title and rect.width > 500:
-            return hwnd, rect
-    return None
+    # Newer builds give the embedded video surface the same title and Qt
+    # class as the editor. Keep foreground process priority, then prefer its
+    # largest Studio window regardless of the video surface's z-order.
+    candidates = [(hwnd, pid, rect) for hwnd, pid, title, cls, rect in list_visible_windows()
+                  if cls.startswith("Qt") and "DJI Studio" in title and rect.width > 500]
+    if not candidates:
+        return None
+    owner = candidates[0][1]
+    return max(((hwnd, rect) for hwnd, pid, rect in candidates if pid == owner),
+               key=lambda item: item[1].width * item[1].height)
+
+
+def studio_overlay(hwnd: int, rect: WindowRect) -> int | None:
+    """Current Studio draws export settings in a separate full-window Qt surface."""
+    owner = window_pid(hwnd)
+    return next((h for h, pid, title, cls, bounds in list_visible_windows()
+                 if owner and pid == owner and title == "AppOverlay"
+                 and cls.startswith("Qt") and bounds == rect), None)
 
 
 def defer_studio_update(owner: int) -> None:
@@ -644,6 +658,51 @@ def move(x: int, y: int) -> None:
         return
     user32.SetCursorPos(x, y)
     time.sleep(0.05)
+
+
+def overlay_click(hwnd: int, x: int, y: int) -> None:
+    """Use synchronous events so Qt does not cancel the click on WM_MOUSELEAVE."""
+    if not message_mode():
+        click(x, y)
+        return
+    from .errors import CliError, EXIT_UNSUPPORTED
+    editor = find_dji_window()
+    if not editor or studio_overlay(*editor) != hwnd:
+        raise CliError(EXIT_UNSUPPORTED, "studio_window_lost", "Export overlay no longer belongs to this editor")
+    main, rect = editor
+    if current_desktop_name().casefold() != "djicli-headless":
+        raise CliError(EXIT_UNSUPPORTED, "overlay_not_ready", "Expected a private Studio desktop")
+    # On a private desktop Qt tests hover against the origin. Prime the
+    # transparent overlay from the editor at its inert heading, then restore
+    # the exact geometry before sending the real click. Never move the cursor.
+    # Retry only the inert heading, never replay an actual export click.
+    for _ in range(4):
+        if user32.GetWindowLongW(hwnd, -20) & 0x20:
+            try:
+                user32.SetWindowPos(main, 0, -1720, -960, 0, 0, 0x15)
+                time.sleep(0.7)
+                shifted = find_dji_window()
+                if not shifted or shifted[0] != main or studio_overlay(*shifted) != hwnd:
+                    raise CliError(EXIT_UNSUPPORTED, "studio_window_lost", "Studio overlay changed during positioning")
+                q = shifted[1]
+                set_input_target(main)
+                move(*q.point(1700 / 3413, 850 / 1920))
+                time.sleep(0.2)
+                click(*q.point(1700 / 3413, 300 / 1920))
+                time.sleep(0.3)
+            finally:
+                user32.SetWindowPos(main, 0, rect.left, rect.top, 0, 0, 0x15)
+            time.sleep(0.7)
+        if find_dji_window() != editor or studio_overlay(*editor) != hwnd:
+            raise CliError(EXIT_UNSUPPORTED, "studio_window_lost", "Studio overlay changed before click")
+        set_input_target(hwnd)
+        move(*rect.point(1700 / 3413, 850 / 1920))
+        time.sleep(0.2)
+        if not (user32.GetWindowLongW(hwnd, -20) & 0x20):
+            break
+    else:
+        raise CliError(EXIT_UNSUPPORTED, "overlay_not_ready", "Studio has not enabled its export controls")
+    click(x, y)
 
 
 def click(x: int, y: int, count: int = 1) -> None:

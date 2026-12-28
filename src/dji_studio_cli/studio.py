@@ -13,7 +13,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import SUPPORTED_STUDIO_VERSION, nova
+from . import SUPPORTED_STUDIO_VERSION, media, nova
 from .errors import CliError, EXIT_INPUT, EXIT_UNSUPPORTED
 from .host import IS_WINDOWS, desktop, same_name_key
 from .media import sha256_file
@@ -43,8 +43,33 @@ def app_paths() -> dict[str, Path]:
 
 def find_install() -> dict:
     found = _windows_install() if IS_WINDOWS else _mac_install()
-    return found or {"version": None, "install_dir": None, "launcher": None, "worker": None,
-                     "supported": False, "launcher_sha256": None, "worker_sha256": None}
+    install = found or {"version": None, "install_dir": None, "launcher": None, "worker": None,
+                        "launcher_sha256": None, "worker_sha256": None}
+
+    install["supported"] = bool(install["worker"] and install["worker_sha256"])
+    install["version_verified"] = install["version"] == SUPPORTED_STUDIO_VERSION
+    return install
+
+
+def native_blockers(install, *, screen=None, tools=None, require_interactive=False):
+    """Check prerequisites independently of release history. No Studio launch."""
+    blockers = []
+    if not install.get("supported"):
+        blockers.append({"code": "studio_missing", "message": "No usable DJI Studio worker found"})
+    if screen is None:
+        screen = desktop.desktop_report()
+    if not screen["verified"]:
+        blockers.append({"code": "desktop_incompatible", "message":
+            "Windows requires 3840x2160 at 250% scaling" if IS_WINDOWS else
+            "Check display size, Accessibility and Screen Recording permissions"})
+    if (require_interactive or not IS_WINDOWS) and not screen["interactive"]:
+        blockers.append({"code": "desktop_locked", "message": "Unlock the desktop for this mode"})
+    if tools is None:
+        tools = {name: media.find_tool(name) for name in ("ffmpeg", "ffprobe")}
+    for name, available in tools.items():
+        if not available:
+            blockers.append({"code": name + "_missing", "message": name + " is required for media verification"})
+    return blockers
 
 
 def _mac_install() -> dict | None:
@@ -66,14 +91,13 @@ def _mac_install() -> dict | None:
             continue
         version = str(info.get("CFBundleShortVersionString") or "")
         worker = bundle / "Contents" / "MacOS" / str(info.get("CFBundleExecutable"))
-        digest = sha256_file(worker) if worker.exists() else None
+        digest = sha256_file(worker) if worker.is_file() else None
         return {
             "version": version,
             "build": info.get("CFBundleVersion"),
             "install_dir": str(bundle),
             "launcher": str(bundle),
-            "worker": str(worker) if worker.exists() else None,
-            "supported": version == SUPPORTED_STUDIO_VERSION,
+            "worker": str(worker) if worker.is_file() else None,
             "launcher_sha256": None,  # a directory
             "worker_sha256": digest,
         }
@@ -108,19 +132,25 @@ def _windows_install() -> dict | None:
                         version = _reg_value(sub, "DisplayVersion") or ""
                         location = _reg_value(sub, "InstallLocation") or ""
                         root = Path(location)
+                        if not root.is_absolute():
+                            continue
                         launcher = root / "DJI Studio.exe"
-                        worker = root / version / "DJI Studio.exe"
-                        if not worker.exists():
-                            candidates = sorted(root.glob("*/DJI Studio.exe"))
-                            worker = candidates[-1] if candidates else worker
+                        # Ignore stale *_deprecated folders and never guess between multiple builds.
+                        candidates = [p for p in root.glob("*/DJI Studio.exe")
+                                      if p.is_file() and re.fullmatch(r"\d+(?:\.\d+)+", p.parent.name)]
+                        worker = next((p for p in candidates if p.parent.name == version), None)
+                        if worker is None:
+                            if len(candidates) != 1:
+                                continue
+                            worker = candidates[0]
+                            version = worker.parent.name
                         return {
                             "version": version,
                             "install_dir": str(root),
                             "launcher": str(launcher) if launcher.exists() else None,
-                            "worker": str(worker) if worker.exists() else None,
-                            "supported": version == SUPPORTED_STUDIO_VERSION,
+                            "worker": str(worker) if worker.is_file() else None,
                             "launcher_sha256": sha256_file(launcher) if launcher.exists() else None,
-                            "worker_sha256": sha256_file(worker) if worker.exists() else None,
+                            "worker_sha256": sha256_file(worker) if worker.is_file() else None,
                         }
                 except OSError:
                     continue

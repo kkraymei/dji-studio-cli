@@ -35,7 +35,7 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
-LONG_RUNNING_TOOLS = frozenset({"create-draft", "export", "batch", "apply"})
+LONG_RUNNING_TOOLS = frozenset({"create-draft", "export", "batch", "apply", "preview"})
 # The server forbids the CLI's GUI mode (real mouse/keyboard/clipboard) for
 # every call unless it was started with this variable set to 1.
 ALLOW_GUI_ENV = "DJI_MCP_ALLOW_GUI"
@@ -254,7 +254,8 @@ TOOLS = TOOLS + (
             "(create, rerender, skip, blocked), its stages (dji: Studio export; audio: ffmpeg filters, "
             "loudness), the rough-cut timeline with its cut list, every parameter change and the plan_hash. Show the plan to the "
             "user and get their explicit approval of that plan_hash before calling apply. Change parameters by "
-            "editing the spec, then plan again."
+            "editing the spec, then plan again. Set spec backend to ffmpeg to prohibit all native stages; "
+            "native requires the DJI stage and auto never substitutes an engine."
         ),
         input_schema={
             "type": "object",
@@ -274,7 +275,7 @@ TOOLS = TOOLS + (
         name="analyze",
         description=(
             "Read-only. Analyse one video file for a rough cut: duration, frame rate, silent intervals and the "
-            "speech segments left after removing them, optionally scene cuts and how far a handheld 360 panorama is "
+            "non-silent intervals left after removing them (not speech recognition), optionally scene cuts and how far a handheld 360 panorama is "
             "tilted and turned. Use the result to write timeline "
             "items (clip, in, out) or a remove_silence rule into the spec, then call plan."
         ),
@@ -287,9 +288,9 @@ TOOLS = TOOLS + (
                 "min_silence": {"type": "number", "minimum": 0.1, "maximum": 30, "default": 0.5,
                                 "description": "Shortest silence in seconds."},
                 "pad": {"type": "number", "minimum": 0, "maximum": 2, "default": 0.15,
-                        "description": "Seconds kept around speech."},
+                        "description": "Seconds kept around non-silent intervals."},
                 "min_keep": {"type": "number", "minimum": 0, "maximum": 10, "default": 0.3,
-                             "description": "Drop speech segments shorter than this (the timeline's min_keep_s)."},
+                             "description": "Drop non-silent intervals shorter than this (the timeline's min_keep_s)."},
                 "scenes": {"type": "boolean", "default": False,
                            "description": "Also detect scene cuts (decodes the whole video; slower)."},
                 "scene_threshold": {"type": "number", "minimum": 0, "maximum": 100, "default": 10,
@@ -362,6 +363,23 @@ TOOLS = TOOLS + (
     ),
 )
 
+TOOLS += (
+    ToolDefinition(
+        name="describe", description="Read-only backend contract, without Studio or draft access.",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        annotations={"title": "Describe backends", "readOnlyHint": True, "destructiveHint": False,
+                     "idempotentHint": True, "openWorldHint": False},
+    ),
+    ToolDefinition(
+        name="preview", description=("Read-only FFmpeg-only rough cut. Pending inputs are provisional. "
+            "Optional loudness measurements distinguish full clips from selected intervals and current rendered cut."),
+        input_schema={"type": "object", "properties": {"spec": _SPEC,
+                      "loudness": {"type": "boolean", "default": False}},
+                      "required": ["spec"], "additionalProperties": False},
+        annotations={"title": "Preview rough cut", "readOnlyHint": True, "destructiveHint": False,
+                     "idempotentHint": True, "openWorldHint": False},
+    ),
+)
 TOOL_BY_NAME: dict[str, ToolDefinition] = {tool.name: tool for tool in TOOLS}
 
 
@@ -531,8 +549,11 @@ def build_cli_args(tool_name: str, arguments: dict[str, Any]) -> list[str]:
     if not isinstance(arguments, dict):
         raise RpcError(INVALID_PARAMS, "Tool arguments must be an object")
 
-    if tool_name == "doctor":
-        return ["doctor", "--json"]
+    if tool_name in {"doctor", "describe"}:
+        return [tool_name, "--json"]
+
+    if tool_name == "preview":
+        return ["preview", "--json", *(["--loudness"] if arguments.get("loudness") else []), "--", arguments["spec"]]
 
     if tool_name == "verify-draft":
         return [

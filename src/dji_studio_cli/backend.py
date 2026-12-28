@@ -5,7 +5,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import PANORAMA_8K, PANORAMA_PRESETS, SUPPORTED_STUDIO_VERSION, studio
+from . import PANORAMA_8K, PANORAMA_PRESETS, studio
 from .draft_verify import verify_draft
 from .errors import CliError, EXIT_EXPORT, EXIT_INPUT, EXIT_TIMEOUT, EXIT_UNSUPPORTED
 from .models import DraftInfo, JobSpec, NativeTask
@@ -15,7 +15,7 @@ if IS_WINDOWS:
         WindowRect, activate_window, click, drag_slow, find_dji_window, paste_text,
         pixel_rgb, press, repeat_key, wait_until, window_process_path, import_dialog, list_visible_windows, submit_import_dialog,
         defer_studio_update, native_dialog, wheel, move, set_input_target, input_desktop_available,
-        message_mode, studio_windows_by_desktop, current_desktop_name, window_pixels,
+        message_mode, studio_windows_by_desktop, current_desktop_name, window_pixels, window_pid, studio_overlay, overlay_click,
     )
 else:
     # macbackend replaces everything that touches the window; what it inherits needs only these.
@@ -23,7 +23,7 @@ else:
 
 # Coordinates were recorded on the verified 3840x2160 desktop. They are
 # expressed relative to the Studio window so moving the window does not break
-# automation. The version check prevents using them on an unknown UI build.
+# automation. Check the desktop and worker before using this layout.
 BASE = WindowRect(213, 60, 3626, 1980)
 
 
@@ -141,6 +141,11 @@ class StudioGuiBackend:
         flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen([str(worker)], cwd=str(worker.parent), creationflags=flags, close_fds=True)
 
+    def _check_worker(self, hwnd: int) -> None:
+        process_path = window_process_path(hwnd)
+        if not process_path or Path(process_path).resolve() != Path(self.install["worker"]).resolve():
+            raise CliError(EXIT_UNSUPPORTED, "unexpected_studio_process", "Cannot confirm the Studio worker for this window")
+
     def _activate(self, hwnd: int) -> None:
         """Make Studio the foreground app or stop before sending any input."""
         if message_mode():
@@ -159,14 +164,12 @@ class StudioGuiBackend:
     def __init__(self, install: dict | None = None, launch_timeout: float = 90.0):
         self.install = install or studio.find_install()
         self.launch_timeout = launch_timeout
-        if not self.install.get("supported"):
-            raise CliError(
-                EXIT_UNSUPPORTED,
-                "studio_version_unsupported",
-                f"DJI Studio {self.install.get('version')!r} is not verified; tested version is {SUPPORTED_STUDIO_VERSION}",
-            )
-        if not self.install.get("worker"):
+        if not self.install.get("worker") or not Path(self.install["worker"]).is_file():
             raise CliError(EXIT_UNSUPPORTED, "studio_missing", "DJI Studio worker executable was not found")
+
+        blockers = studio.native_blockers(self.install)
+        if blockers:
+            raise CliError(EXIT_UNSUPPORTED, blockers[0]["code"], blockers[0]["message"])
 
     @property
     def version(self) -> str:
@@ -184,7 +187,9 @@ class StudioGuiBackend:
         # Inside the export settings surface this point is RGB(47,48,50). On the
         # normal editor the same point is either sky video or media-grid gray.
         x, y = rect.point(*_relative(2000, 300))
-        r, g, b = pixel_rgb(x, y)
+        editor = find_dji_window() if message_mode() else None
+        overlay = studio_overlay(*editor) if editor else None
+        r, g, b = window_pixels(overlay, [(x, y)])[0] if overlay else pixel_rgb(x, y)
         return abs(r - 47) <= 4 and abs(g - 48) <= 4 and abs(b - 50) <= 4
 
     def _cancel_open_dialog(self, rect: WindowRect) -> None:
@@ -319,9 +324,7 @@ class StudioGuiBackend:
             time.sleep(4.5 if launched else 0.4)
 
         hwnd, rect = found
-        process_path = window_process_path(hwnd)
-        if process_path and Path(process_path).resolve() != Path(self.install["worker"]).resolve():
-            raise CliError(EXIT_UNSUPPORTED, "unexpected_studio_process", f"Running Studio is {process_path}; expected {self.install['worker']}")
+        self._check_worker(hwnd)
         self._activate(hwnd)
         if launched:
             active = self._start_clean(hwnd)
@@ -382,6 +385,7 @@ class StudioGuiBackend:
                 raise CliError(EXIT_UNSUPPORTED, "studio_window_timeout", "DJI Studio did not expose a window after launch")
             pause(4.5)
         hwnd, rect = found
+        self._check_worker(hwnd)
         self._activate(hwnd)
         if launched:
             active = self._start_clean(hwnd)
@@ -418,6 +422,7 @@ class StudioGuiBackend:
         picker, _ = dialog
         pause(1.2)
         quoted = str(paths[0]) if len(paths) == 1 else " ".join(f'"{path}"' for path in paths)
+        owner_pid = window_pid(hwnd)
         if not submit_import_dialog(picker, quoted):
             raise CliError(EXIT_EXPORT, "import_controls_missing", "Could not verify the selected file names")
         if not wait_until(lambda: all(w[0] != picker for w in list_visible_windows()), remaining(8)):
@@ -426,6 +431,7 @@ class StudioGuiBackend:
         # draggable. Existing LRF proxies make this typically 8–15 seconds.
         pause(15.0 if len(paths) <= 2 else min(45, 12 + 2 * len(paths)))
 
+        hwnd = self._editor_after_import(owner_pid, rect, remaining(30))
         added = 0
         edge = 0
         headless = message_mode()
@@ -504,6 +510,25 @@ class StudioGuiBackend:
         verify_draft(Path(final.project_path), paths)
         remaining(1)
         return final
+
+    def _editor_after_import(self, owner_pid: int, previous: WindowRect, timeout: float) -> int:
+        # Qt can recreate the editor or briefly stop painting while it indexes media.
+        def editor():
+            found = find_dji_window()
+            if not found or not owner_pid or window_pid(found[0]) != owner_pid:
+                return None
+            hwnd, rect = found
+            if (rect.width, rect.height) != (previous.width, previous.height):
+                return None
+            self._check_worker(hwnd)
+            return hwnd if self._backdrop(hwnd) != "blank" else None
+
+        hwnd = wait_until(editor, timeout=timeout, interval=0.4)
+        if not hwnd:
+            raise CliError(EXIT_UNSUPPORTED, "studio_window_lost",
+                           "The original Studio editor did not recover after import", pid=owner_pid)
+        self._clear_dialogs(hwnd)
+        return hwnd
 
     def _timeline_append_point(self, hwnd: int) -> tuple[int, int]:
         """Screen point just past the last clip on the main track (headless).
@@ -606,10 +631,18 @@ class StudioGuiBackend:
         owner = find_dji_window()
         if not owner:
             raise CliError(EXIT_EXPORT, "studio_window_lost", "Studio not visible")
-        self._click(rect, 2550, 806 if preset in PANORAMA_PRESETS else 698)
+        overlay = studio_overlay(*owner)
+        y = 806 if preset in PANORAMA_PRESETS else 698
+        if overlay:
+            overlay_click(overlay, *self._point(rect, 2540, y))
+        else:
+            self._click(rect, 2550, y)
         dialog = wait_until(lambda: import_dialog(owner[0], folder=True), 6)
         if not dialog:
-            raise CliError(EXIT_EXPORT, "folder_picker_missing", "Studio did not open its folder picker")
+            windows = [(title[:45], cls, bounds.width, bounds.height)
+                       for _, pid, title, cls, bounds in list_visible_windows()
+                       if pid == window_pid(owner[0]) and bounds.width > 300]
+            raise CliError(EXIT_EXPORT, "folder_picker_missing", "Studio did not open its folder picker", windows=windows)
         picker, _ = dialog
         activate_window(picker)
         time.sleep(0.8)
@@ -647,14 +680,22 @@ class StudioGuiBackend:
         rect = self._refresh_rect(hwnd)
         self._cancel_open_dialog(rect)
         self._clear_dialogs(hwnd)
+        def settings_surface():
+            overlay = studio_overlay(hwnd, rect)
+            return (overlay or hwnd) if self._dialog_open(rect) else None
+
         self._click(rect, 3170, 100)  # 导出
-        if not wait_until(lambda: self._dialog_open(rect), timeout=4.0, interval=0.12):
+        surface = wait_until(settings_surface, timeout=5.0, interval=0.15)
+        if not surface:
+            if studio_overlay(hwnd, rect):
+                raise CliError(EXIT_EXPORT, "export_layout_unknown", "Unrecognised Studio overlay; nothing submitted")
             # Focus loss is the common cause after another desktop app changed
             # foreground state. Re-activate and retry the single idempotent click.
             self._clear_dialogs(hwnd)
             self._activate(hwnd)
             self._click(rect, 3170, 100)
-            if not wait_until(lambda: self._dialog_open(rect), timeout=4.0, interval=0.12):
+            surface = wait_until(settings_surface, timeout=5.0, interval=0.15)
+            if not surface:
                 raise CliError(EXIT_EXPORT, "export_dialog_not_open", "DJI Studio did not open its export settings dialog")
         time.sleep(0.35)
 
@@ -677,11 +718,18 @@ class StudioGuiBackend:
         self._activate(hwnd)
         if not self._dialog_open(rect):
             raise CliError(EXIT_EXPORT, "export_dialog_lost", "Export dialog lost before submission")
-        self._click(rect, 2150, 694 if spec.preset in PANORAMA_PRESETS else 590)  # 文件名
+        name_y = 694 if spec.preset in PANORAMA_PRESETS else 590
+        if surface != hwnd:
+            overlay_click(surface, *self._point(rect, 2150, name_y))
+        else:
+            self._click(rect, 2150, name_y)
         time.sleep(0.16)
         paste_text(staging.stem, settle=0.2)
         time.sleep(0.25)
-        self._click(rect, 2490, 1652)  # 导出 dialog submit
+        if surface != hwnd:
+            overlay_click(surface, *self._point(rect, 2490, 1652))
+        else:
+            self._click(rect, 2490, 1652)  # 导出 dialog submit
 
         row: dict | None = None
         observed_states: list[int] = []

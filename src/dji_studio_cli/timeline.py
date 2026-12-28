@@ -19,7 +19,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from . import analysis, ffstage, media
+from . import analysis, audio, ffstage, media
 from .errors import CliError, EXIT_INPUT, EXIT_VALIDATION
 from .ffstage import ENCODERS, check_keys as _keys, number as _num, spec_error as _error
 
@@ -88,12 +88,16 @@ def normalize(raw, clip_ids: list[str], output_dir: Path) -> dict | None:
 def resolve(timeline: dict, files: dict[str, str]) -> dict:
     """Turn items into frame-snapped segments of real files (runs silence detection)."""
     infos, pieces, dropped = {}, [], []
+    nominal_seconds = 0.0
     for index, item in enumerate(timeline["items"], 1):
         path = files[item["clip"]]
         if path not in infos:
             infos[path] = analysis.describe(Path(path))
         info = infos[path]
         fps = info["fps"] or 30.0
+        requested_end = item["out"] if item["out"] is not None else info["duration"]
+        nominal_seconds += requested_end - item["in"]
+        requested = {"requested_in": item["in"], "requested_out": requested_end}
         start = analysis.snap(item["in"], fps)
         end = analysis.snap(min(item["out"] if item["out"] is not None else info["duration"], info["duration"]), fps)
         if end - start < 1 / fps:
@@ -107,9 +111,9 @@ def resolve(timeline: dict, files: dict[str, str]) -> dict:
         else:
             segments = [[round(start, 6), round(end, 6)]]
         if not segments:
-            dropped.append({"item": index, "clip": item["clip"], "in": start, "out": end, "reason": "all silent"})
+            dropped.append({**requested, "item": index, "clip": item["clip"], "in": start, "out": end, "reason": "all silent"})
             continue
-        pieces.append({"clip": item["clip"], "file": path, "in": start, "out": end, "segments": segments,
+        pieces.append({**requested, "clip": item["clip"], "file": path, "in": start, "out": end, "segments": segments,
                        "removed_seconds": round((end - start) - sum(e - s for s, e in segments), 3)})
     if not pieces:
         raise CliError(EXIT_INPUT, "timeline_empty", "Nothing is left after silence removal; lower noise_db")
@@ -120,13 +124,16 @@ def resolve(timeline: dict, files: dict[str, str]) -> dict:
     height = int(video["height"] or first["height"])
     seconds = sum(e - s for piece in pieces for s, e in piece["segments"])
     return {"pieces": pieces, "dropped": dropped, "files": infos, "fps": fps, "width": width - width % 2, "height": height - height % 2,
+            "requested_seconds": round(nominal_seconds, 6),
+            "xml_sequence_frames": sum(round(e * fps) - round(s * fps) for p in pieces for s, e in p["segments"]),
             "segment_count": sum(len(p["segments"]) for p in pieces), "output_seconds": round(seconds, 3)}
 
 
 def public_cut(cut: dict) -> dict:
     return {"fps": cut["fps"], "width": cut["width"], "height": cut["height"],
             "segment_count": cut["segment_count"], "output_seconds": cut["output_seconds"],
-            "pieces": [{k: p[k] for k in ("clip", "in", "out", "segments", "removed_seconds")} for p in cut["pieces"]],
+            "requested_seconds": cut["requested_seconds"], "xml_sequence_frames": cut["xml_sequence_frames"],
+            "pieces": [{k: p[k] for k in ("clip", "requested_in", "requested_out", "in", "out", "segments", "removed_seconds")} for p in cut["pieces"]],
             "dropped": cut["dropped"]}
 
 
@@ -192,6 +199,10 @@ def _verify(path: Path, cut: dict, timeout: float) -> dict:
         failures.append(f"size {info['width']}x{info['height']} is not {cut['width']}x{cut['height']}")
     decoded = media.full_decode(path, timeout=timeout)
     frames = decoded if decoded is not None else info["frames"]
+    if decoded is None or decoded <= 0:
+        failures.append("actual decoded frame count is unavailable")
+    if info["fps"] is None or abs(info["fps"] - cut["fps"]) > max(0.0001, cut["fps"] * 1e-5):
+        failures.append(f"output fps {info['fps']} does not match requested fps {cut['fps']}")
     # fps conversion of each piece may round one frame either way.
     if abs(frames - expected_frames) > len(cut["pieces"]):
         failures.append(f"{frames} video frames, expected {expected_frames}")
@@ -199,8 +210,16 @@ def _verify(path: Path, cut: dict, timeout: float) -> dict:
         failures.append("no audio stream")
     if failures:
         raise CliError(EXIT_VALIDATION, "timeline_validation_failed", "; ".join(failures))
+    loudness = audio.measure_output(path, timeout)
+    peak = loudness["true_peak_dbfs"]
+    warnings = [f"Rough-cut audio reaches {peak:g} dBTP"] if peak is not None and peak >= 0 else []
     return {"ok": True, "size": info["size"], "duration": info["duration"],
+            "output_loudness_scope": "rendered_rough_cut", "output_loudness": loudness, "warnings": warnings,
             "video_frames": frames, "expected_frames": expected_frames, "fps": info["fps"],
+            "fps_fraction": info["fps_fraction"], "requested_seconds": cut["requested_seconds"],
+            "frame_count_source": "full_decode" if decoded is not None else "stream_report_or_estimate",
+            "frame_duration_seconds": frames / info["fps"] if info["fps"] else None,
+            "duration_delta_seconds": round(info["duration"] - cut["requested_seconds"], 6),
             "width": info["width"], "height": info["height"], "video_codec": info["video_codec"],
             "segment_count": cut["segment_count"]}
 

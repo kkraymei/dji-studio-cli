@@ -25,14 +25,14 @@ Windows example using an existing UTF-8 workflow file named `shoot.json`. Check 
 
 ```powershell
 .\dji-studio.cmd doctor --json
-.\dji-studio.cmd plan "D:\Harbour\shoot.json" --json
+.\dji-studio.cmd plan ".\shoot.json" --json
 ```
 
 执行完成后查询当前产物。以下命令只读取结果。  
 After execution, list the current outputs. This command is read-only.
 
 ```powershell
-.\dji-studio.cmd outputs "D:\Harbour\shoot.json" --json
+.\dji-studio.cmd outputs ".\shoot.json" --json
 ```
 
 ## 联动工作流 / From DJI footage to Premiere Pro
@@ -50,3 +50,31 @@ After execution, list the current outputs. This command is read-only.
 ---
 
 [第三方许可声明 / Third-party notices](THIRD_PARTY_NOTICES.md)
+
+## v1.0.0 / Backend and quality contract
+
+Python 3.11+, FFmpeg and ffprobe are required for silent media workflows. Optional NumPy enables panorama level estimation. DJI Studio is required only for native stages; install it independently. This release does not redistribute Studio, FFmpeg, or media.
+
+```powershell
+.\dji-studio.cmd --version
+.\dji-studio.cmd describe --json
+.\dji-studio.cmd preview .\shoot.json --loudness --json
+.\dji-studio.cmd plan .\shoot.json --json
+# Only apply after confirming the exact current plan_hash:
+.\dji-studio.cmd apply .\shoot.json --approve <plan_hash> --headless --json
+.\dji-studio.cmd outputs .\shoot.json --json
+```
+
+On macOS use `./dji-studio` in place of the Windows launcher. A Python wheel is also available; use `dji-studio` after installing it into a Python environment.
+
+### Routing and evidence / 后端与验证边界
+
+- `spec.backend`: `auto` follows the declared stages; `native` requires a DJI stage for every clip; `ffmpeg` forbids DJI stages, raw OSV and drafts. There is **no automatic engine fallback**. FFmpeg panorama effects require already stitched footage; its stabilization and horizon estimates are not DJI native stabilization, calibration, optical stitching or a substitute for an unknown native function.
+- `describe` does not inspect Studio or drafts. `doctor` augments the capability contract with installed-host and runtime checks. Native mode uses Studio through its desktop UI; even hidden-desktop mode is not truly hostless. Historical validation covered Windows Studio 1.0.0.25947 and macOS Studio 1.2.45. Windows 1.2.46.36626 and other newer builds are **not certified**; version history is informational, never a guarantee of compatibility. Worker/layout/tool checks can reject an incompatible environment but do not constitute an actual export test. No native OSV stitching, stabilization, horizon correction or full native export has been freshly verified for this release.
+- `preview --loudness` reports a provisional rough cut before processing and verified clip-based cuts after processing. It reports full-clip and selected audio separately, and the actual rendered rough-cut loudness where available. Non-silence is not speech recognition. Full-clip measurements are not a final mix; true-peak warnings are surfaced without automatically altering gain.
+- `spec_hash` identifies the JSON content; only **the current `plan_hash`** authorizes execution. `outputs` separates unverified records from missing outputs and never passes unverified outputs to another CLI. Check stage/backend provenance, actual decoded frame counts, frame timing, XML bounds and failure/recovery information; a verified artifact does not imply correct visual semantics.
+- `package` previews by default and writes only on explicit `--apply`; it stream-copies one H.264 picture track, optionally replaces its audio with a duration-matched finished mono/stereo mix, and publishes AAC-LC/MP4 only after verification. It does not mix music or encode the video again. It will not overwrite existing files.
+
+v1.0.0 提供真正无需宿主的 FFmpeg 粗剪预览、静默效果/音频/时间线及 H.264/AAC 封装。DJI 原生导出仍依赖宿主，Windows 新版 1.2.46.36626 尚未认证，不能以版本探测、自动回归或 FFmpeg 近似效果代替原生 OSV、拼接、防抖、校平的实机验证。审批只能使用当前计划哈希，源不可核验的文件不会被当作已验证产物。
+
+See [Workflow and delivery guide](docs/workflows.md) and [MCP setup](docs/mcp.md). The shared updater is distributed in the portable source bundle and source distribution, for explicitly configured trusted feeds; it is not bundled in the Python wheel. No signed production feed is configured by this release. Automatic update checks are opt-in.

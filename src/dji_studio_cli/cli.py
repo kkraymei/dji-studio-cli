@@ -114,6 +114,7 @@ def _error_result(error: CliError, backend: str = "dji-studio-gui", input_value=
 
 
 def cmd_doctor(args) -> int:
+    from . import capabilities
     install = studio.find_install()
     window = find_dji_window()
     try:
@@ -128,16 +129,30 @@ def cmd_doctor(args) -> int:
     running_path = window_process_path(window[0]) if window else None
     tools_ok = bool(ffmpeg and ffprobe)
     desktop = desktop_report()
-    supported = bool(install.get("supported") and tools_ok and desktop["verified"] and desktop["interactive"])
+    tools = {"ffmpeg": ffmpeg, "ffprobe": ffprobe}
+    blockers = studio.native_blockers(install, screen=desktop, tools=tools, require_interactive=True)
+    hidden_blockers = studio.native_blockers(install, screen=desktop, tools=tools)
+    supported = not blockers
+    version_verified = bool(install.get("version_verified"))
     report = {
         "cli_version": __version__,
         "status": "ready" if supported else "unsupported",
         "studio": install,
         "running": {"detected": bool(window), "path": running_path, "window_rect": window[1].__dict__ if window else None},
-        "supported_studio_versions": [SUPPORTED_STUDIO_VERSION],
+        "verified_studio_versions": [SUPPORTED_STUDIO_VERSION],
+        "blockers": blockers,
+        "warnings": (["Studio build has no historical UI validation. Verify a short export before batch use."]
+                     if install.get("supported") and not version_verified else []),
+        "capability_contract": capabilities.contract(ffmpeg, ffprobe, install, supported),
+        "capabilities": {
+            "native_studio": {"supported": supported, "requires_studio": True},
+            "ffmpeg": {"tools_available": tools_ok, "requires_studio": False,
+                       "operations": ["analyze", "effects", "audio", "timeline", "preview", "package"]},
+        },
         "backend": {
             "type": "dji-studio-gui",
-            "verified": True,
+            "verified": version_verified,
+            "verification_scope": "installed_version_in_historical_support_matrix",
             # These two describe the default GUI mode; --headless needs neither
             # (see "headless" and "modes" below).
             "requires_interactive_desktop": True,
@@ -186,6 +201,8 @@ def cmd_doctor(args) -> int:
         "desktop": desktop,
         "headless": {
             "available": True,
+            "ready": not hidden_blockers,
+            "blockers": hidden_blockers,
             "flag": "--headless",
             "desktop": f"WinSta0\\{headless.DESKTOP_NAME}",
             "requires_unlocked_desktop": False,
@@ -214,6 +231,10 @@ def cmd_doctor(args) -> int:
         _print_json(report)
     else:
         print(f"dji-studio {__version__}: {report['status']}")
+        for warning in report["warnings"]:
+            print(f"Warning: {warning}")
+        for issue in blockers:
+            print(f"{issue['code']}: {issue['message']}")
         print(f"Studio {install.get('version')}: {install.get('worker')}")
         print("Backend: dji-studio-gui " + (
               "(uses the mouse, keyboard and foreground while it works in Studio, not while encoding; "
@@ -245,6 +266,7 @@ def _describe_mac(report: dict) -> None:
         "verified": True, "input": "8-bit sources, for which Studio cannot switch to 10 bits",
         "output": {"container": "mp4", "video": "HEVC Main 4K60 8-bit", "color": "SDR Rec.709", "audio": "AAC stereo 48kHz"}}
     report["headless"] = {"available": True, "flag": "--headless", "desktop": "a private virtual display",
+                          "ready": report["headless"]["ready"], "blockers": report["headless"]["blockers"],
                           "requires_unlocked_desktop": True}
 
 
@@ -706,6 +728,10 @@ def build_parser() -> argparse.ArgumentParser:
     doctor = sub.add_parser("doctor", help="report installation, backend, tools, and drafts")
     doctor.add_argument("--json", action="store_true")
     doctor.set_defaults(func=cmd_doctor)
+    from . import capabilities
+    describe = sub.add_parser("describe", help="JSON backend contract; no Studio or draft access")
+    describe.add_argument("--json", action="store_true", help="accepted for symmetry; always JSON")
+    describe.set_defaults(func=capabilities.cmd_describe)
 
     export = sub.add_parser("export", help="export a Studio draft or original video through the native GUI")
     export.add_argument("input", help="registered draft name/id, project directory, .proj path, or original video")
@@ -744,22 +770,38 @@ def build_parser() -> argparse.ArgumentParser:
 
     from . import workflow
     from . import analysis
-    analyze = sub.add_parser("analyze", help="read-only: silences, speech segments and (optionally) scene cuts of a media file")
+    analyze = sub.add_parser("analyze", help="read-only: silences, non-silent segments and (optionally) scene cuts of a media file")
     analyze.add_argument("input", help="video file")
     analyze.add_argument("--noise-db", type=float, default=-35.0, help="silence threshold in dBFS (default -35)")
     analyze.add_argument("--min-silence", type=float, default=0.5, help="shortest silence in seconds (default 0.5)")
-    analyze.add_argument("--pad", type=float, default=0.15, help="seconds kept around speech (default 0.15)")
-    analyze.add_argument("--min-keep", type=float, default=0.3, help="drop speech segments shorter than this (default 0.3)")
+    analyze.add_argument("--pad", type=float, default=0.15, help="seconds kept around non-silent intervals (default 0.15)")
+    analyze.add_argument("--min-keep", type=float, default=0.3, help="drop non-silent segments shorter than this (default 0.3)")
     analyze.add_argument("--scenes", action="store_true", help="also detect scene cuts (decodes the video; slower)")
     analyze.add_argument("--scene-threshold", type=float, default=10.0, help="scdet threshold 0-100 (default 10)")
     analyze.add_argument("--level", action="store_true", help="also measure how far a 360 panorama is tilted and turned (slow; needs numpy)")
     analyze.add_argument("--timeout", type=float, default=1800.0, help="per-pass timeout in seconds")
     analyze.add_argument("--json", action="store_true")
     analyze.set_defaults(func=analysis.cmd_analyze)
+    from . import delivery
+    package = sub.add_parser("package", help="preview a shareable H.264/AAC MP4; --apply publishes a new file")
+    package.add_argument("input", help="local MP4/MOV with one H.264 video stream")
+    package.add_argument("--output", "-o", required=True, help="new delivery .mp4 (never overwrites)")
+    package.add_argument("--audio", help="optional duration-matched mono/stereo finished mix, replacing source audio")
+    package.add_argument("--audio-kbps", type=int, default=320)
+    package.add_argument("--timeout", type=float, default=1800, help="maximum seconds per pass")
+    package.add_argument("--apply", action="store_true")
+    package.add_argument("--json", action="store_true")
+    package.set_defaults(func=delivery.cmd_package)
     plan = sub.add_parser("plan", help="read-only: show what a workflow spec would render, every parameter change, and the plan hash to approve")
     plan.add_argument("spec", help="workflow spec (UTF-8 JSON)")
     plan.add_argument("--json", action="store_true")
     plan.set_defaults(func=workflow.cmd_plan)
+    from . import preview
+    preview_cmd = sub.add_parser("preview", help="read-only rough cut and optional selected audio measurements; no native stages")
+    preview_cmd.add_argument("spec")
+    preview_cmd.add_argument("--loudness", action="store_true", help="measure full and selected clip audio separately")
+    preview_cmd.add_argument("--json", action="store_true", help="accepted for symmetry; always JSON")
+    preview_cmd.set_defaults(func=preview.cmd_preview)
 
     apply = sub.add_parser("apply", help="run a workflow spec, only if its current plan matches the approved hash")
     apply.add_argument("spec", help="workflow spec (UTF-8 JSON)")

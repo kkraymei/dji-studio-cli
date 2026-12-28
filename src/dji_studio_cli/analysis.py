@@ -137,11 +137,13 @@ def cmd_analyze(args) -> int:
             silent = silences(path, rule["noise_db"], rule["min_silence_s"], timeout=args.timeout)
             silent = [[round(s, 3), round(min(e, info["duration"]), 3)] for s, e in silent]
             speech = keep_segments(0.0, info["duration"], silent, rule, info["fps"] or 30.0)
-            payload.update(silences=silent, speech_segments=speech,
+            payload.update(silences=silent, speech_segments=speech, non_silent_segments=speech,
+                           non_silent_seconds=round(sum(e - s for s, e in speech), 3),
                            silent_seconds=round(sum(e - s for s, e in silent), 3),
                            speech_seconds=round(sum(e - s for s, e in speech), 3))
         else:
-            payload.update(silences=None, speech_segments=None)
+            payload.update(silences=None, speech_segments=None, non_silent_segments=None, non_silent_seconds=None)
+        payload["segment_method"] = "silence_threshold_with_padding_not_speech_recognition"
         if args.scenes:
             payload["scenes"] = scenes(path, args.scene_threshold, timeout=args.timeout)
         if args.level:
@@ -163,7 +165,7 @@ def cmd_analyze(args) -> int:
     else:
         print(f"{path.name}: {info['duration']:.3f}s {info['width']}x{info['height']} {info['fps']:g} fps")
         if payload.get("speech_segments") is not None:
-            print(f"  speech {payload['speech_seconds']:.2f}s in {len(payload['speech_segments'])} segment(s); "
+            print(f"  non-silent {payload['non_silent_seconds']:.2f}s in {len(payload['non_silent_segments'])} segment(s); "
                   f"silence {payload['silent_seconds']:.2f}s")
             for s, e in payload["speech_segments"]:
                 print(f"    keep {s:.3f} - {e:.3f}")

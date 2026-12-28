@@ -41,6 +41,7 @@ import time
 from pathlib import Path
 
 from . import audio, effects as effects_stage, level, timeline as timeline_stage
+from .capabilities import BACKENDS, STAGE_BACKENDS
 from . import DEFAULT_PRESET, PANORAMA_PRESETS, PRESETS
 from .errors import CliError, EXIT_INPUT, EXIT_OK, EXIT_TIMEOUT, EXIT_UNSUPPORTED
 from .host import desktop, same_name_key
@@ -49,7 +50,7 @@ from .models import JobResult, last_json_object
 
 SPEC_VERSION = 1
 RAW_SUFFIXES = {".osv", ".mp4", ".mov", ".m4v"}
-TOP_KEYS = {"spec_version", "name", "output_dir", "defaults", "clips", "timeline"}
+TOP_KEYS = {"spec_version", "name", "output_dir", "defaults", "clips", "timeline", "backend"}
 CLIP_KEYS = {"id", "source", "output", "dji", "effects", "audio", "note"}
 DEFAULT_KEYS = {"dji", "effects", "audio"}
 STAGES_DIR = ".stages"
@@ -116,6 +117,9 @@ def load_spec(spec_path: Path) -> dict:
     _check_keys("spec", raw, TOP_KEYS)
     if raw.get("spec_version") != SPEC_VERSION:
         raise _spec_error(f"spec_version must be {SPEC_VERSION}")
+    backend = raw.get("backend", "auto")
+    if backend not in BACKENDS:
+        raise _spec_error(f"backend must be one of {BACKENDS}")
     base = spec_path.parent
     output_dir = raw.get("output_dir")
     if not isinstance(output_dir, str) or not output_dir.strip():
@@ -123,7 +127,7 @@ def load_spec(spec_path: Path) -> dict:
     output_dir = (base / Path(output_dir).expanduser()).resolve()
     defaults = raw.get("defaults", {})
     _check_keys("defaults", defaults, DEFAULT_KEYS)
-    dji_defaults = defaults.get("dji", {})
+    dji_defaults = defaults.get("dji", False if backend == "ffmpeg" else {})
     if dji_defaults is False:
         dji_defaults = None
     else:
@@ -190,7 +194,7 @@ def load_spec(spec_path: Path) -> dict:
         for path in (timeline["output"], timeline["xml"]):
             if path in clip_outputs:
                 raise _spec_error(f"timeline writes {path}, which is also a clip output")
-    return {"spec": str(spec_path.resolve()), "name": raw.get("name"), "output_dir": str(output_dir), "clips": clips,
+    return {"backend": backend, "spec": str(spec_path.resolve()), "spec_hash": _digest(raw), "name": raw.get("name"), "output_dir": str(output_dir), "clips": clips,
             "timeline": timeline}
 
 
@@ -292,8 +296,11 @@ def _resolve_source(clip: dict) -> dict:
         path = Path(clip["source"])
         try:
             fingerprint = _file_fingerprint(path)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             return {"blockers": [{"code": "source_missing", "message": f"Source file not found: {path}"}]}
+        except OSError as exc:
+            code = "source_permission_denied" if isinstance(exc, PermissionError) else "source_unreadable"
+            return {"blockers": [{"code": code, "message": f"Cannot verify source {path}: {exc}"}]}
         blockers = []
         if clip["dji"] is None:
             if path.suffix.lower() == ".osv":
@@ -435,7 +442,7 @@ def _plan_timeline(spec: dict, items: list[dict], entry: dict) -> dict:
     used = list(dict.fromkeys(piece["clip"] for piece in timeline["items"]))
     params = {"timeline": timeline, "inputs": {cid: by_id[cid]["params_hash"] for cid in used}}
     params_hash = _digest(params)
-    step = {"params_hash": params_hash, "params": params, "clips": used, "blockers": []}
+    step = {"backend": "ffmpeg", "params_hash": params_hash, "params": params, "clips": used, "blockers": []}
     blocked = [cid for cid in used if by_id[cid]["action"] == "blocked"]
     if blocked:
         step["blockers"].append({"code": "timeline_clip_blocked", "message": f"Blocked clip(s): {', '.join(blocked)}"})
@@ -494,7 +501,16 @@ def build_plan(spec_path: Path) -> dict:
     items, taken = [], set()
     base_outputs = [clip["output"] for clip in spec["clips"]]
     for clip in spec["clips"]:
-        resolved = _resolve_source(clip)
+        policy = spec["backend"]
+        blocked_by_policy = (
+            policy == "ffmpeg" and (clip["dji"] is not None or clip["source_kind"] == "draft"
+                                    or Path(clip["source"]).suffix.lower() == ".osv")
+            or policy == "native" and clip["dji"] is None)
+        if blocked_by_policy:
+            resolved = {"blockers": [{"code": "backend_conflict", "message":
+                f"Clip {clip['id']} conflicts with backend={policy}; no engine substitution is allowed"}]}
+        else:
+            resolved = _resolve_source(clip)
         blockers = list(resolved["blockers"])
         if (clip["audio"] is not None or clip["effects"] is not None) and not audio.media.find_tool("ffmpeg"):
             blockers.append({"code": "ffmpeg_missing", "message": "ffmpeg is required for the effects and audio stages"})
@@ -521,7 +537,10 @@ def build_plan(spec_path: Path) -> dict:
             blockers.append({"code": "output_conflict", "message": f"Several clips write {clip['output']}"})
         entry = recorded.get(clip["id"]) or {}
         pending = entry.get("pending") or {}
-        item = {"id": clip["id"], "source": clip["source"], "source_kind": clip["source_kind"],
+        stages_declared = [name for name in STAGE_ORDER if clip[name] is not None]
+        item = {"backend": "native" if clip["dji"] is not None else "ffmpeg",
+                "declared_stages": [{"stage": name, "backend": STAGE_BACKENDS[name]} for name in stages_declared],
+                "id": clip["id"], "source": clip["source"], "source_kind": clip["source_kind"],
                 "dji": clip["dji"], "effects": clip["effects"], "audio": clip["audio"], "output_seconds": output_seconds, "params_hash": params_hash, "params": params,
                 "export_input": resolved.get("export_input")}
         if blockers:
@@ -547,8 +566,20 @@ def build_plan(spec_path: Path) -> dict:
             item.update(action="create", output=clip["output"], reason="new", version=1)
         if item["action"] in {"create", "rerender"}:
             item["stages"] = _plan_stages(clip, params, entry, item["output"])
+            for stage in item["stages"]:
+                stage["backend"] = STAGE_BACKENDS[stage["stage"]]
         taken.add(item["output"])
         items.append(item)
+    # Preflight only when the plan would actually run a native stage. Cached native artifacts do not need Studio.
+    if any(s["stage"] == "dji" and s["action"] == "render"
+                                         for i in items for s in i.get("stages", [])):
+        from . import studio
+        installed = studio.find_install()
+        blockers = studio.native_blockers(installed)
+        if blockers:
+            for item in items:
+                if any(s["stage"] == "dji" and s["action"] == "render" for s in item.get("stages", [])):
+                    item.update(action="blocked", blockers=blockers)
     counts = {name: sum(1 for item in items if item["action"] == name)
               for name in ("create", "rerender", "skip", "blocked")}
     hashed = {"spec_version": SPEC_VERSION, "spec": spec["spec"], "items": [
@@ -558,14 +589,24 @@ def build_plan(spec_path: Path) -> dict:
     timeline = _plan_timeline(spec, items, state.get("timeline") or {}) if spec["timeline"] else None
     if timeline:
         hashed["timeline"] = {key: timeline.get(key) for key in ("action", "output", "xml", "params_hash")}
+    if spec["backend"] != "auto":
+        hashed["backend"] = spec["backend"]
     plan_hash = _digest(hashed)
     render = [item for item in items if item["action"] in {"create", "rerender"}]
     seconds = [item["output_seconds"] for item in render]
     timeline_runs = bool(timeline and timeline["action"] in {"create", "rerender"})
     status = ("blocked" if counts["blocked"] or (timeline and timeline["action"] == "blocked")
               else ("ready" if render or timeline_runs else "noop"))
+    required = {s["backend"] for i in items if i["action"] in {"create", "rerender"}
+                for s in i.get("stages", []) if s["action"] == "render"}
+    if timeline_runs:
+        required.add("ffmpeg")
     return {
+        "backend": spec["backend"], "execution_backends": sorted(required),
+        "requires_studio": "native" in required if status != "blocked" else None,
+        "truly_headless": "native" not in required if status != "blocked" else None,
         "type": "plan", "status": status, "spec": spec["spec"], "name": spec["name"],
+        "spec_hash": spec["spec_hash"],
         "output_dir": spec["output_dir"], "plan_hash": plan_hash, "counts": counts,
         "render_output_seconds": None if any(s is None for s in seconds) else round(sum(seconds), 3),
         "items": items,
@@ -743,7 +784,13 @@ def _run_timeline(spec_path: Path, state: dict, plan: dict, step: dict) -> tuple
                 "elapsed_ms": round((time.monotonic() - started) * 1000), "error": exc.as_error()}, exc.exit_code
     history = entry.get("history", []) + ([{"outputs": {k: v["output"] for k, v in entry["outputs"].items()},
                                             "params": entry.get("params")}] if entry.get("outputs") else [])
-    state["timeline"] = {"params_hash": step["params_hash"], "params": step["params"], "outputs": outputs,
+    timing = {"requested_seconds": cut["requested_seconds"], "xml_sequence_frames": cut["xml_sequence_frames"],
+              "cut_seconds": cut["output_seconds"], "rendered": {
+                  k: verification[k] for k in ("duration", "video_frames", "fps_fraction", "frame_count_source",
+                                               "frame_duration_seconds", "duration_delta_seconds", "output_loudness_scope",
+                                               "output_loudness", "warnings") if k in verification
+              } or None}
+    state["timeline"] = {"timing": timing, "params_hash": step["params_hash"], "params": step["params"], "outputs": outputs,
                          "version": step["version"], "plan_hash": plan["plan_hash"], "cut": timeline_stage.public_cut(cut),
                          "applied_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "history": history}
     write_state(spec_path, state)
@@ -760,31 +807,62 @@ def current_outputs(plan: dict, state: dict) -> dict:
     ``outputs`` is the flat media list other CLIs read (Adobe CLI's ``--files`` takes it);
     the timeline XML is listed apart because it is a sequence, not media.
     """
-    clips, missing = {}, []
+    clips, missing, unverified, provenance = {}, [], {}, {}
+    unavailable = {"source_permission_denied", "source_unreadable", "source_missing", "draft_unreadable"}
+
+    blocked_sources = set()
+
+    def verified_record(label, record, reasons):
+        # An artifact must exist and match the last state to be reported as
+        # present-but-unverified, never handed to an importer as current.
+        if record.get("output"):
+            try:
+                stat = Path(record["output"]).stat()
+            except (FileNotFoundError, NotADirectoryError):
+                return False
+            except OSError as exc:
+                reasons = [*reasons, {"code": "output_unreadable", "message": str(exc)}]
+            else:
+                if (stat.st_size, stat.st_mtime_ns) != (record.get("output_size"), record.get("output_mtime_ns")):
+                    return False
+                if not reasons:
+                    return True
+            unverified[label] = {"recorded_output": record["output"], "reasons": reasons}
+        return False
     for item in plan["items"]:
         record = state["clips"].get(item["id"]) or {}
-        if record.get("params_hash") == item["params_hash"] and _output_intact(record):
+        reasons = [error for error in item.get("blockers", []) if error["code"] in unavailable or error["code"] == "backend_conflict"]
+        if reasons:
+            blocked_sources.add(item["id"])
+        if verified_record(item["id"], record, reasons) and record.get("params_hash") == item["params_hash"]:
             clips[item["id"]] = record["output"]
-        else:
+            provenance[item["id"]] = {"declared_stages": item["declared_stages"],
+                                      "recorded_stage_evidence": record.get("stage_evidence")}
+        elif item["id"] not in unverified:
             missing.append(item["id"])
-    timeline = None
+    timeline = timing = None
     step = plan.get("timeline")
     if step:
         recorded = state.get("timeline") or {}
-        files = (recorded.get("outputs") or {}) if recorded.get("params_hash") == step["params_hash"] else {}
+        all_files = recorded.get("outputs") or {}
+        files = all_files if recorded.get("params_hash") == step["params_hash"] else {}
+        deps = [cid for cid in step["clips"] if cid in blocked_sources or cid in unverified]
+        reasons = [{"code": "timeline_input_unverified", "clips": deps}] if deps else []
         timeline = {}
         for key in ("output", "xml"):
             if step.get(key):
-                record = files.get(key) or {}
-                if _output_intact(record) and (key != "xml" or _xml_current(files, list(clips.values()))):
-                    timeline[key] = record["output"]
-                else:
-                    missing.append(f"timeline.{key}")
+                label = f"timeline.{key}"
+                intact = verified_record(label, all_files.get(key) or {}, reasons)
+                if intact and key in files and (key != "xml" or _xml_current(files, list(clips.values()))):
+                    timeline[key] = files[key]["output"]
+                elif label not in unverified:
+                    missing.append(label)
     # The approved cut as a plain list of (file, in, out) in source seconds, the format of
     # Adobe CLI's 'pr assemble --cuts'. Only when the timeline is current: its cut was
     # computed from exactly these clip files.
     cuts = []
-    if step and timeline is not None and not any(m.startswith("timeline.") for m in missing):
+    if step and timeline is not None and not any(m.startswith("timeline.") for m in [*missing, *unverified]):
+        timing = (state.get("timeline") or {}).get("timing")
         for piece in ((state.get("timeline") or {}).get("cut") or {}).get("pieces", []):
             path = clips.get(piece["clip"])
             if path is None:
@@ -792,9 +870,10 @@ def current_outputs(plan: dict, state: dict) -> dict:
                 break
             cuts.extend({"file": path, "in": s, "out": e} for s, e in piece["segments"])
     media = list(clips.values()) + ([timeline["output"]] if timeline and timeline.get("output") else [])
-    return {"outputs": media, "clips": clips, "timeline": timeline,
+    return {"outputs": media, "clips": clips, "clip_provenance": provenance,
+            "timeline": timeline, "timeline_timing": timing,
             "xml": [timeline["xml"]] if timeline and timeline.get("xml") else [],
-            "cuts": cuts, "missing": missing, "complete": not missing}
+            "cuts": cuts, "missing": missing, "unverified": unverified, "complete": not (missing or unverified)}
 
 
 def cmd_outputs(args) -> int:
@@ -810,7 +889,7 @@ def cmd_outputs(args) -> int:
                      "error": exc.as_error()})
         return exc.exit_code
     _print_json({"type": "outputs", "status": "complete" if found["complete"] else "incomplete",
-                 "spec": str(spec_path), "plan_hash": plan["plan_hash"], **found})
+                 "spec": str(spec_path), "backend": plan["backend"], "plan_hash": plan["plan_hash"], "spec_hash": plan["spec_hash"], **found})
     return EXIT_OK if found["complete"] else EXIT_PARTIAL
 
 
@@ -829,9 +908,12 @@ def apply_needs_hidden_desktop(spec: str) -> bool:
     plan cannot be built, the relaunch reports the same error as before.
     """
     try:
-        return plan_needs_studio(build_plan(Path(spec).expanduser()))
-    except CliError:
+        plan = build_plan(Path(spec).expanduser())
+        if plan["status"] != "ready" or not plan_needs_studio(plan):
+            return False
         return True
+    except CliError:
+        return False
 
 
 def cmd_apply(args) -> int:
@@ -872,6 +954,13 @@ def _apply(args, locks: contextlib.ExitStack) -> int:
                       plan_hash=plan["plan_hash"])
     run = [item for item in plan["items"] if item["action"] in {"create", "rerender"}]
     needs_studio = plan_needs_studio(plan)
+    if needs_studio:
+        from . import studio
+        install = studio.find_install()
+        blockers = studio.native_blockers(install)
+        if blockers:
+            return refuse(CliError(EXIT_UNSUPPORTED, blockers[0]["code"], blockers[0]["message"]),
+                          plan_hash=plan["plan_hash"])
     if needs_studio and gui_forbidden() and not getattr(args, "headless", False) and not headless.is_child():
         return refuse(CliError(EXIT_UNSUPPORTED, "gui_forbidden",
                                f"{gui_refusal()} This plan runs DJI Studio."),
@@ -884,10 +973,12 @@ def _apply(args, locks: contextlib.ExitStack) -> int:
                                "Close DJI Studio before apply; it opens and closes Studio for each clip"))
     state = read_state(spec_path)
     results: list[tuple[JobResult, int]] = []
+    attempted, succeeded, finished, failures = set(), set(), set(), []
     for item in plan["items"]:
         if item["action"] == "skip":
             result = JobResult(None, "skipped", item["source"], item["output"], "workflow", None, 0, None)
-            emit({**result.public(), "clip_id": item["id"], "action": "skip"})
+            emit({**result.public(), "clip_id": item["id"], "action": "skip",
+                  "declared_stages": item["declared_stages"], "executed": False})
             results.append((result, EXIT_OK))
     stopped = False
     studio_runs = 0
@@ -906,9 +997,10 @@ def _apply(args, locks: contextlib.ExitStack) -> int:
                 continue
             if stage["action"] == "reuse":
                 last_input = stage["output"]
-                stage_log.append({"stage": stage["stage"], "status": "reused", "output": stage["output"],
+                stage_log.append({"stage": stage["stage"], "backend": stage["backend"], "status": "reused", "output": stage["output"],
                                   "sha256": (stage_records.get(stage["stage"]) or {}).get("sha256")})
                 continue
+            attempted.add(stage["backend"])
             if stage["stage"] == "dji":
                 if not (studio_runs == 0 and item.get("resume")):
                     _close_test_studio()
@@ -932,20 +1024,21 @@ def _apply(args, locks: contextlib.ExitStack) -> int:
                     write_state(spec_path, state)
                 last_input = stage["output"]
             payload["stage"] = stage["stage"]
-            stage_log.append({"stage": stage["stage"], "status": payload.get("status"), "output": stage["output"],
+            stage_log.append({"stage": stage["stage"], "backend": stage["backend"], "status": payload.get("status"), "output": stage["output"],
                               "sha256": (payload.get("verification") or {}).get("sha256"),
                               "elapsed_ms": payload.get("elapsed_ms")})
             if not (payload.get("status") in {"success", "skipped"} and code == EXIT_OK):
                 break
-        payload.update(clip_id=item["id"], action=item["action"])
-        if len(stage_log) > 1:
-            payload["stages"] = stage_log
+            succeeded.add(stage["backend"])
+        payload.update(clip_id=item["id"], action=item["action"], declared_stages=item["declared_stages"])
+        payload["stages"] = stage_log
         emit(payload)
         if payload.get("status") in {"success", "skipped"} and code == EXIT_OK:
             record = _file_record(item["output"], (payload.get("verification") or {}).get("sha256"), item["params_hash"])
             state["clips"][item["id"]] = {
                 **record,
                 "params": item["params"],
+                "stage_evidence": stage_log,
                 "version": item.get("version", 1), "plan_hash": plan["plan_hash"],
                 "applied_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 **({"stages": stage_records} if stage_records else {}),
@@ -954,6 +1047,9 @@ def _apply(args, locks: contextlib.ExitStack) -> int:
             }
             write_state(spec_path, state)
         results.append((JobResult.from_payload(payload), code))
+        finished.add(item["id"])
+        if code != EXIT_OK:
+            failures.append(item["id"])
         if payload.get("stage") == "dji" and (
                 code == EXIT_TIMEOUT or (payload.get("error") or {}).get("code") == "apply_child_failed"):
             # Studio may still be encoding: stop here and resume with the same approval.
@@ -962,18 +1058,29 @@ def _apply(args, locks: contextlib.ExitStack) -> int:
     if needs_studio and not stopped:
         _close_test_studio()
     unprocessed = len(run) - (len(results) - plan["counts"]["skip"])
+    remaining = [i["id"] for i in run if i["id"] not in finished]
     step = plan.get("timeline")
     if step and step["action"] in {"create", "rerender"}:
         failed = [cid for cid in step["clips"] if "params_hash" not in state["clips"].get(cid, {})
                   or state["clips"][cid]["params_hash"] != _item_hash(plan, cid)]
         if stopped or failed:
             unprocessed += 1
+            remaining.append("timeline")
         else:
+            attempted.add("ffmpeg")
             payload, code = _run_timeline(spec_path, state, plan, step)
+            if code == EXIT_OK:
+                succeeded.add("ffmpeg")
+            else:
+                failures.append("timeline")
             emit(payload)
             results.append((JobResult.from_payload(payload), code))
     summary, code = _result_summary(results, round((time.monotonic() - started) * 1000))
-    summary.update(plan_hash=plan["plan_hash"], unprocessed=unprocessed)
+    summary.update(plan_hash=plan["plan_hash"], unprocessed=unprocessed,
+                   backend=plan["backend"], planned_backends=plan["execution_backends"],
+                   execution_backends=sorted(attempted), successful_backends=sorted(succeeded),
+                   failed_items=failures, unprocessed_items=remaining,
+                   resume_strategy="replan_then_approve_current_hash")
     found = current_outputs(plan, state)
     summary.update(outputs=found["outputs"], xml=found["xml"])
     emit(summary)

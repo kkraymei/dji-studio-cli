@@ -259,7 +259,7 @@ def save_failure_screenshot(command: str) -> str | None:
         return _save_mac_screenshots(folder, command)
     path = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{command}.bmp"
     try:
-        if save_window_bmp(found[0], path):
+        if save_window_bmp(desktop.studio_overlay(*found) or found[0], path):
             print(f"headless: Studio screenshot saved to {path}", file=sys.stderr, flush=True)
             return str(path)
     except OSError:
