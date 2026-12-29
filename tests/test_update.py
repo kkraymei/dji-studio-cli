@@ -36,9 +36,9 @@ def _use_fake_updater(monkeypatch, tmp_path: Path, returncode: int = 0):
     return script.resolve(), calls
 
 
-def test_version_is_unified_as_1_0_0():
+def test_version_is_unified_as_1_1_0():
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert __version__ == "1.0.0"
+    assert __version__ == "1.1.0"
     assert metadata["project"]["version"] == __version__
     assert metadata["project"]["scripts"]["dji-studio"] == "dji_studio_cli.cli:main"
     assert metadata["project"]["scripts"]["dji-studio-mcp"] == "dji_studio_cli.mcp_server:main"
@@ -48,7 +48,7 @@ def test_version_flag_and_runtime_module_share_version(capsys):
     with pytest.raises(SystemExit) as stopped:
         cli.main(["--version"])
     assert stopped.value.code == 0
-    assert capsys.readouterr() == ("dji-studio 1.0.0\n", "")
+    assert capsys.readouterr() == ("dji-studio 1.1.0\n", "")
     assert cli.__version__ == __version__
 
 
@@ -74,7 +74,7 @@ def test_update_help_documents_every_mode_and_flag(capsys):
     for option in ("--check", "--rollback", "--auto", "--json", "--yes"):
         assert option in text
     assert "project 'dji'" in text
-    assert "version '1.0.0'" in text
+    assert "version '1.1.0'" in text
     assert "Default action: upgrade" in text
     assert "CREATIVE_UPDATE_DJI=1" in text
     assert "0/false/no/off" in text
@@ -93,7 +93,7 @@ def test_update_forwards_project_version_flags_and_exit_code(tmp_path, monkeypat
     script, calls = _use_fake_updater(monkeypatch, tmp_path, returncode=17)
     assert cli.main(argv) == 17
 
-    expected = ["C:/Test/python.exe", str(script), "dji", "1.0.0", *tail]
+    expected = ["C:/Test/python.exe", str(script), "dji", "1.1.0", *tail]
     assert calls == [
         (
             expected,
@@ -111,7 +111,7 @@ def test_explicit_auto_is_silent_and_never_consumes_stdin(tmp_path, monkeypatch)
         "C:/Test/python.exe",
         str(script),
         "dji",
-        "1.0.0",
+        "1.1.0",
         "--auto",
         "--json",
         "--yes",
@@ -225,18 +225,18 @@ def test_auto_check_skips_unconfigured_explicit_and_noninteractive_use(
 ):
     _script, calls = _use_fake_updater(monkeypatch, tmp_path)
     monkeypatch.setattr(updater, "is_interactive", lambda: interactive)
-    updater.maybe_auto_check(command, "1.0.0", environ=environment)
+    updater.maybe_auto_check(command, "1.1.0", environ=environment)
     assert calls == []
 
 
 def test_auto_check_invokes_only_auto_and_relays_stderr_reminders(tmp_path, monkeypatch):
     script, calls = _use_fake_updater(monkeypatch, tmp_path, returncode=19)
     monkeypatch.setattr(updater, "is_interactive", lambda: True)
-    updater.maybe_auto_check("doctor", "1.0.0", environ={updater.AUTO_CHECK_ENV: "1"})
+    updater.maybe_auto_check("doctor", "1.1.0", environ={updater.AUTO_CHECK_ENV: "1"})
 
     assert calls == [
         (
-            ["C:/Test/python.exe", str(script), "dji", "1.0.0", "--auto"],
+            ["C:/Test/python.exe", str(script), "dji", "1.1.0", "--auto"],
             {
                 "cwd": str(tmp_path.resolve()),
                 "check": False,
@@ -256,7 +256,7 @@ def test_auto_check_failures_are_silent_and_nonfatal(tmp_path, monkeypatch, caps
         raise OSError("helper disappeared")
 
     monkeypatch.setattr(updater.subprocess, "run", fail)
-    updater.maybe_auto_check("doctor", "1.0.0", environ={updater.AUTO_CHECK_ENV: "1"})
+    updater.maybe_auto_check("doctor", "1.1.0", environ={updater.AUTO_CHECK_ENV: "1"})
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
@@ -273,7 +273,7 @@ def test_interactive_opt_in_runs_before_command_and_keeps_exit_status(tmp_path, 
 
     assert cli.main(["doctor"]) == EXIT_OK
     assert len(calls) == 1
-    assert calls[0][0][-3:] == ["dji", "1.0.0", "--auto"]
+    assert calls[0][0][-3:] == ["dji", "1.1.0", "--auto"]
     assert calls[0][1]["stdout"] == subprocess.DEVNULL
     assert "stderr" not in calls[0][1]
 
@@ -294,10 +294,10 @@ def test_real_helper_receives_exact_contract_arguments(tmp_path, capfd):
     stub.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
 
     assert updater.run_update(
-        "1.0.0", mode="check", json_output=True, yes=True, script=stub
+        "1.1.0", mode="check", json_output=True, yes=True, script=stub
     ) == 0
     captured = capfd.readouterr()
-    assert json.loads(captured.out) == ["dji", "1.0.0", "--check", "--json", "--yes"]
+    assert json.loads(captured.out) == ["dji", "1.1.0", "--check", "--json", "--yes"]
     assert captured.err == ""
 
 
@@ -310,7 +310,7 @@ def test_real_auto_helper_hides_stdout_and_relays_stderr(tmp_path, capfd):
         encoding="utf-8",
     )
 
-    assert updater.run_update("1.0.0", mode="auto", script=stub) == 0
+    assert updater.run_update("1.1.0", mode="auto", script=stub) == 0
     captured = capfd.readouterr()
     assert captured.out == ""
     assert "update reminder" in captured.err

@@ -76,6 +76,7 @@ def test_a_lock_excludes_other_processes_and_dies_with_its_owner():
     code = ("import sys, time; sys.path.insert(0, 'src')\n"
             "from dji_studio_cli import macos\n"
             f"macos.LOCK_PREFIX = {macos.LOCK_PREFIX!r}\n"
+            f"macos._lock_directory = lambda: macos.Path({str(macos._lock_directory())!r})\n"
             "with macos.exclusive('t') as held:\n    print(held, flush=True); time.sleep(30)")
     other = subprocess.Popen([sys.executable, "-c", code], cwd=Path(__file__).parents[1], stdout=subprocess.PIPE, text=True)
     try:
@@ -616,3 +617,314 @@ def test_picture_is_saved_as_a_readable_png(tmp_path):
     _painted([((0, 0, 2, 2), (242, 36, 67))], 4, 3).save_png(path)
     listed = subprocess.run(["/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)], capture_output=True, text=True)
     assert "pixelWidth: 4" in listed.stdout and "pixelHeight: 3" in listed.stdout
+
+
+# This Mac's state never fails for the wrong reason ------------------------------------
+
+def test_what_blocks_studio_is_named(monkeypatch):
+    install, tools = {"supported": True}, {"ffmpeg": True, "ffprobe": True}
+    screen = {"verified": False, "fits": False, "interactive": True, "permissions": {"accessibility": False, "screen_recording": True}}
+    monkeypatch.setattr(macos, "responsible_app", lambda: "/Applications/Some Client.app")
+    shown = studio.native_blockers(install, screen=screen, tools=tools, require_interactive=True)
+    assert [item["code"] for item in shown] == ["permission_missing", "desktop_incompatible"]
+    assert shown[0]["permissions"] == ["accessibility"] and "Some Client" in shown[0]["message"]
+    assert "Privacy_Accessibility" in shown[0]["message"] and "Privacy_ScreenCapture" not in shown[0]["message"]
+    screen["permissions"]["accessibility"] = True  # --headless brings its own display
+    assert studio.native_blockers(install, screen=screen, tools=tools) == []
+
+
+def test_permissions_are_asked_for_only_when_missing(monkeypatch):
+    asked, granted = [], {"accessibility": True, "screen_recording": True}
+    monkeypatch.setattr(macos, "permissions", lambda: granted)
+    monkeypatch.setattr(macos, "_ask_accessibility", lambda prompt: asked.append("accessibility"))
+    monkeypatch.setattr(macos, "_CGRequestScreenCaptureAccess", lambda: asked.append("screen_recording"))
+    macos.request_permissions()
+    assert asked == []
+    granted.update(accessibility=False)
+    macos.request_permissions()
+    assert asked == ["accessibility"]
+
+
+def test_asking_without_a_prompt_agrees_with_the_plain_check():
+    assert macos._ask_accessibility(False) == macos._AXIsProcessTrusted()  # the real call, which shows nothing
+    assert macos.responsible_app()
+
+
+def test_accessibility_for_studio_alone_is_not_enough(monkeypatch):
+    """macOS 27 then says "trusted", but the file panels stay closed to this process."""
+    refused = []
+    monkeypatch.setattr(macos, "_AXIsProcessTrusted", lambda: True)
+    monkeypatch.setattr(macos, "_CGPreflightScreenCaptureAccess", lambda: True)
+    monkeypatch.setattr(macos, "_pids_of", lambda name: [7])
+    monkeypatch.setattr(macos, "_AXUIElementCopyAttributeValue", lambda *a: refused[0])
+    install, tools = {"supported": True}, {"ffmpeg": True, "ffprobe": True}
+
+    def blockers(**mode):
+        limited = macos.accessibility_limited()
+        screen = {"verified": True, "fits": True, "interactive": True, "permissions": macos.permissions(),
+                  "accessibility_limited": limited}
+        return [item["code"] for item in studio.native_blockers(install, screen=screen, tools=tools, **mode)]
+    refused[:] = [-25211]
+    assert blockers(require_interactive=True) == ["permission_limited"] and blockers() == []
+    refused[:] = [0]
+    assert blockers(require_interactive=True) == blockers() == []
+
+
+@pytest.fixture
+def settings(tmp_path, monkeypatch):
+    path = tmp_path / "setting.ini"
+    path.write_text("[General]\nblob=\"{\\\"a\\\":1}\"\nkey_export_folder=/gone\nkey_export_pano_folder=/gone\nlast=1\n", encoding="utf-8")
+    monkeypatch.setattr(studio, "app_paths", lambda: {"settings": path})
+    return path
+
+
+@pytest.mark.parametrize("name", ["staging", "目标 文件夹", "a, b; c=d"])
+def test_studio_starts_with_the_export_folder(settings, tmp_path, name):
+    folder, before = tmp_path / name, settings.read_text(encoding="utf-8")
+    assert studio.preset_export_folder(folder) and folder.is_dir()
+    assert all(studio.export_folder(key) == str(folder) for key in studio.EXPORT_FOLDERS)
+    kept = lambda text: [line for line in text.splitlines() if "folder" not in line]
+    assert kept(settings.read_text(encoding="utf-8")) == kept(before)
+    assert [item.name for item in tmp_path.glob("setting.ini*")] == ["setting.ini"]
+
+
+def test_a_folder_the_settings_cannot_name_is_left_to_the_dialog(settings, tmp_path):
+    before = settings.read_bytes()
+    assert not studio.preset_export_folder(tmp_path / 'a"b')
+    settings.write_text("[General]\n", encoding="utf-8")
+    assert not studio.preset_export_folder(tmp_path / "x") and settings.read_text(encoding="utf-8") == "[General]\n"
+    assert before != settings.read_bytes()
+
+
+def test_the_settings_of_a_running_studio_are_not_touched(monkeypatch, tmp_path):
+    backend = macbackend.MacStudioBackend.__new__(macbackend.MacStudioBackend)
+    backend.install, backend.export_folder, preset = {"install_dir": "/x.app"}, tmp_path, []
+    monkeypatch.setattr(studio, "preset_export_folder", preset.append)
+    monkeypatch.setattr(macbackend.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(macos, "studio_pids", lambda: [1])
+    backend._launch_worker()
+    assert preset == []
+    monkeypatch.setattr(macos, "studio_pids", lambda: [])
+    backend._launch_worker()
+    assert preset == [tmp_path]
+
+
+def test_a_silent_studio_restarts_for_another_folder_but_not_while_it_encodes(settings, tmp_path, monkeypatch):
+    backend, closed, encoding = macbackend.MacStudioBackend.__new__(macbackend.MacStudioBackend), [], []
+    backend.export_folder = tmp_path / "next"
+    monkeypatch.setattr(macos, "studio_pids", lambda: [1])
+    monkeypatch.setattr(macos, "quit_studio", closed.append)
+    monkeypatch.setattr(studio, "query_database", lambda *a: encoding)
+    backend._restart_for_folder()
+    assert not closed  # with the real mouse it may be the user's
+    monkeypatch.setenv(macos.INPUT_MODE_ENV, "message")
+    encoding.append({"id": 1})
+    backend._restart_for_folder()
+    assert not closed
+    encoding.clear()
+    backend._restart_for_folder()
+    assert len(closed) == 1
+    studio.preset_export_folder(backend.export_folder)
+    backend._restart_for_folder()
+    assert len(closed) == 1
+
+
+def test_a_timeline_that_ends_out_of_sight_is_zoomed_out(gui, monkeypatch):
+    """Studio shows no playhead there, which is not a keyboard that belongs to something else."""
+    backend, clicks = gui
+    state = {"end": 1284, "at": 84, "keys": True}
+
+    def press(key):
+        if state["keys"]:
+            state.update(at={"home": 84, "end": state["end"]}.get(key, state["at"]), end=704 if key == "-" else state["end"])
+    monkeypatch.setattr(backend, "_press", press)
+    monkeypatch.setattr(backend, "_playhead", lambda: state["at"] if state["at"] < 1261 else None)
+    assert backend._timeline_end() == 704 and not clicks
+    state.update(keys=False, at=300)  # now it does belong to something else, until the timeline is clicked
+    monkeypatch.setattr(macos, "click", lambda x, y: clicks.append((x, y)) or state.update(keys=True))
+    assert backend._timeline_end() == 704 and len(clicks) == 1
+
+
+def test_a_card_is_selected_by_itself_before_it_is_dragged(gui, monkeypatch):
+    backend, clicks = gui
+    card, done = SimpleNamespace(rect=WindowRect(236, 200, 296, 260), title="a"), []
+    monkeypatch.setattr(backend, "_activate", lambda hwnd: None)
+    monkeypatch.setattr(macos, "drag_slow", lambda *points: done.append(len(clicks)))
+    backend._append(1, card, first=True)
+    backend._append(1, card, first=True, alone=False)
+    assert done == [0, 1] and clicks == [(230, 178)]
+
+
+def test_a_partly_failed_batch_leaves_studio_only_while_it_encodes(monkeypatch):
+    rows = []
+    monkeypatch.setattr(studio, "query_database", lambda *a: rows)
+    assert not cli._still_encoding(cli.EXIT_PARTIAL) and not cli._still_encoding(EXIT_OK)
+    assert cli._still_encoding(cli.EXIT_TIMEOUT)
+    rows.append({"id": 1})
+    assert cli._still_encoding(cli.EXIT_PARTIAL) and not cli._still_encoding(EXIT_OK)
+
+
+def test_a_file_is_handed_to_studio_and_the_panel_is_only_the_fallback(gui, monkeypatch):
+    backend, _clicks = gui
+    backend.install = {"install_dir": "/Applications/DJI Studio.app"}
+    opened, panels, shown = [], [], [[], ["card"], ["card"]]
+    monkeypatch.setattr(backend, "_activate", lambda hwnd: None)
+    monkeypatch.setattr(backend, "_cards", lambda name: shown.pop(0) if len(shown) > 1 else shown[0])
+    monkeypatch.setattr(macbackend.subprocess, "run", lambda command, **k: opened.append(command))
+    monkeypatch.setattr(backend, "_choose_in_panel", lambda path, what: panels.append(path) or shown.__setitem__(slice(None), [["late"]]))
+    monkeypatch.setattr(backend, "_refuse_system_prompt", lambda: None)
+    backend._hand_over([Path("/a.mp4"), Path("/b c.mp4"), Path("/a.mp4")])
+    assert opened[0][-2:] == ["/a.mp4", "/b c.mp4"] and "-g" in opened[0] and len(opened) == 1
+    assert backend._import(1, Path("/a.mp4"), lambda limit: limit) == "card" and not panels
+    shown[:] = [[]]
+    assert backend._import(1, Path("/a.mp4"), lambda limit: 0.01) == "late" and panels == [Path("/a.mp4")]
+
+
+def test_studio_is_not_released_while_it_is_told_something(monkeypatch):
+    released, told = [], []
+    monkeypatch.setattr(macos, "studio_pids", lambda: [os.getpid()])
+    monkeypatch.setattr(macos, "_CFRelease", released.append)
+    monkeypatch.setattr(macos, "_AXUIElementSetAttributeValue",
+                        lambda reference, *a: told.append(reference not in released) or 0)
+    macos.show_studio(False)
+    assert told == [True] and released
+
+
+def test_an_interface_macos_no_longer_has_fails_only_when_used():
+    gone = macos._declare(macos._cg, "CGNoSuchFunction", None)
+    also_gone = macos._declare(macos._load("NoSuchFramework"), "Anything", None)
+    for function, name in ((gone, "CGNoSuchFunction"), (also_gone, "Anything")):
+        with pytest.raises(CliError) as exc:
+            function(1, 2)
+        assert exc.value.error_code == "macos_interface_missing" and name in exc.value.message
+
+
+def test_a_silent_studio_is_recognised_in_any_language(monkeypatch):
+    monkeypatch.setattr(macos, "front_pid", lambda: 0)
+    monkeypatch.setattr(macos, "studio_pids", lambda: [os.getpid()])
+    monkeypatch.setenv("LC_ALL", "zh_CN.UTF-8")
+    macos.remember_silent_studio()
+    monkeypatch.delenv("LC_ALL")
+    monkeypatch.delenv("LANG", raising=False)
+    assert macos.silent_studio(os.getpid())
+
+
+def test_the_screen_stays_on_only_while_studio_is_driven():
+    def held() -> str:
+        listed = subprocess.run(["/usr/bin/pmset", "-g", "assertions"], capture_output=True, text=True).stdout
+        return "\n".join(line for line in listed.splitlines() if f"pid {os.getpid()}(" in line)
+    with macos.keep_awake():
+        assert "PreventUserIdleSystemSleep" in held() and "DisplaySleep" not in held()
+        with cli.hold_studio() as free:
+            assert free and "PreventUserIdleDisplaySleep" in held()
+        assert "DisplaySleep" not in held()
+    assert not held()
+
+
+def test_lock_files_do_not_pile_up_and_still_exclude():
+    directory = macos._lock_directory()
+    with macos.exclusive("spec-1"):
+        assert [path.name for path in directory.glob("*spec-1")]
+    assert not list(directory.glob("*spec-1"))
+
+
+def test_a_lock_on_a_file_that_was_just_removed_does_not_count(monkeypatch):
+    """The last owner removes the file between this process opening and locking it."""
+    path, lock, calls = macos._lock_directory() / "removed", macos.fcntl.flock, []
+
+    def flock(descriptor, how):
+        if not calls:
+            os.unlink(path)
+        calls.append(descriptor)
+        lock(descriptor, how)
+    monkeypatch.setattr(macos.fcntl, "flock", flock)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mine = macos._lock_file(path)
+    try:
+        assert len(calls) == 2 and macos._lock_file(path) is None  # it holds the file everybody else sees
+    finally:
+        os.close(mine)
+
+
+def test_what_macos_leaves_on_a_card_is_not_footage(tmp_path, monkeypatch, capsys):
+    card, out = tmp_path / "card", tmp_path / "out"
+    for name in ("DCIM/a.OSV", "DCIM/._a.OSV", ".Trashes/501/old.OSV", "DCIM/b.mp4"):
+        (card / name).parent.mkdir(parents=True, exist_ok=True)
+        (card / name).write_bytes(b"x")
+    started = []
+    monkeypatch.setattr(cli, "find_dji_window", lambda: None)
+    monkeypatch.setattr(cli, "_close_test_studio", lambda *a: True)
+    monkeypatch.setattr(cli.subprocess, "run", lambda command, **k: started.append(Path(command[4]).relative_to(card)) or
+                        subprocess.CompletedProcess(command, 0, '{"status": "success"}', ""))
+    args = SimpleNamespace(json=True, resume=False, preset="panorama", timeout=9, range=None)
+    assert cli._run_raw_batch(card, out, args) == EXIT_OK
+    assert started == [Path("DCIM/a.OSV"), Path("DCIM/b.mp4")]
+    (card / "DCIM" / "A.mov").write_bytes(b"x")  # would be written over a.mp4 on a usual macOS volume
+    capsys.readouterr()
+    assert cli._run_raw_batch(card, out, args) == EXIT_INPUT
+    assert json.loads(capsys.readouterr().out.splitlines()[0])["error"]["code"] == "batch_output_conflict"
+
+
+def test_ffmpeg_is_told_where_homebrew_keeps_vulkan(monkeypatch):
+    monkeypatch.delenv("DYLD_FALLBACK_LIBRARY_PATH", raising=False)
+    folders = host.vulkan_environment()["DYLD_FALLBACK_LIBRARY_PATH"].split(":")
+    assert {"/usr/lib", "/usr/local/lib", "/opt/homebrew/lib"} <= set(folders)
+    monkeypatch.setenv("DYLD_FALLBACK_LIBRARY_PATH", "/mine")
+    assert host.vulkan_environment()["DYLD_FALLBACK_LIBRARY_PATH"].startswith("/mine:")
+
+
+def test_a_gpu_that_cannot_take_a_picture_is_not_used(monkeypatch):
+    listing = "[Vulkan @ 0a] GPU listing:\n[Vulkan @ 0a]     0: Apple M6 (integrated) (0x1b0303f0)\n"
+    monkeypatch.setattr(ffstage.subprocess, "run", lambda command, **k: subprocess.CompletedProcess(
+        command, 1 if "-vf" in command else 0, "", listing))
+    assert ffstage.vulkan_device.__wrapped__() is None
+
+
+def test_the_launcher_finds_a_recent_python(tmp_path):
+    launcher = Path(__file__).parents[1] / "dji-studio"
+
+    def python(folder: str, name: str, works: bool) -> Path:
+        path = tmp_path / folder / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f'#!/bin/sh\n{f"""exec "{sys.executable}" "$@" """ if works else "exit 1"}\n')
+        path.chmod(0o755)
+        return path
+
+    def run(path: str, **env):
+        return subprocess.run([launcher, "--version"], capture_output=True, text=True, timeout=60,
+                              env={"PATH": path, "HOME": str(tmp_path), **env})
+    python("bin", "python3", False)
+    python("bin", "python3.12", True)
+    result = run(f"{tmp_path / 'bin'}:/usr/bin:/bin")
+    assert result.returncode == 0 and result.stdout.startswith("dji-studio "), result.stderr
+    # An explicit choice is never replaced by another Python.
+    refused = run(f"{tmp_path / 'bin'}:/usr/bin:/bin", DJI_STUDIO_PYTHON=str(tmp_path / "bin" / "python3"))
+    assert refused.returncode == 3 and "DJI_STUDIO_PYTHON" in refused.stderr
+
+
+def test_png_colours_and_rows_are_in_order(tmp_path):
+    import struct
+    import zlib
+    picture = macos.Picture(2, 2, bytes([1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]))
+    picture.save_png(tmp_path / "a.png")
+    data, at, body = (tmp_path / "a.png").read_bytes(), 8, b""
+    while at < len(data):
+        size, kind = struct.unpack(">I4s", data[at:at + 8])
+        body += data[at + 8:at + 8 + size] if kind == b"IDAT" else b""
+        at += 12 + size
+    assert zlib.decompress(body) == bytes([0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12])
+
+
+def test_scrolling_is_measured_as_the_plain_comparison_would():
+    import random
+    rng = random.Random(4)
+    width, height = 1280, 720
+    base = bytes(rng.randrange(256) for _ in range(width * 4))
+    rows = [base[(at := rng.randrange(width) * 4):] + base[:at] for _ in range(height + 200)]
+    noisy = lambda data: bytes(value ^ (index % 4099 == 0) for index, value in enumerate(data))
+    before = macos.Picture(width, height, b"".join(rows[:height]))
+    for shift in (0, 1, 53, 167):
+        after = macos.Picture(width, height, noisy(b"".join(rows[shift:shift + height])))
+        assert macbackend.MacStudioBackend._scrolled(before, after) == shift
+    flat = macos.Picture(width, height, bytes(width * height * 4))
+    assert macbackend.MacStudioBackend._scrolled(flat, flat) == 0

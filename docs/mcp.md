@@ -2,7 +2,7 @@
 
 `dji_studio_cli.mcp_server` 为现有 `dji-studio` CLI 提供标准 MCP stdio 入口。实现只使用 Python 标准库，复用现有命令行、退出码和 JSON 输出契约。
 
-MCP 服务本身不会直接读写 SQLite、运行中的 `.proj`、Studio 设置或 Codex 配置。调用 `create-draft`、`export` 或 `batch` 时，既有 CLI 仍会按原方式驱动 DJI Studio。
+MCP 服务本身不会直接读写 SQLite、运行中的 `.proj`、Studio 设置或 Codex 配置。在 macOS 上，CLI 会在启动 Studio 之前把导出文件夹写入它的 `setting.ini`。调用 `create-draft`、`export` 或 `batch` 时，既有 CLI 仍会按原方式驱动 DJI Studio。
 
 ## 启动
 
@@ -17,9 +17,34 @@ $env:PYTHONPATH = 'C:\Apps\dji-studio-cli\src'
 
 ## macOS
 
-用 `./dji-studio` 同一个 Python 启动，`PYTHONPATH` 指向仓库的 `src`。`headless` 默认 `true`，Studio 在虚拟显示器上运行，只在点弹窗时短暂借用鼠标指针，详见 README 的“macOS”一节。“辅助功能”和“屏幕录制”权限要授给 MCP 客户端，屏幕不能锁定。
+用 Python 3.11+ 启动，`PYTHONPATH` 指向仓库的 `src`。`headless` 默认 `true`，Studio 在虚拟显示器上运行，只在点弹窗时短暂借用鼠标指针，详见 [README 的“macOS”一节](../README.md#macos)。“辅助功能”和“屏幕录制”权限要授给 MCP 客户端，屏幕不能锁定。缺哪项权限、该授给哪个应用，用 `doctor` 工具查看。
 
-## 本机 Codex 配置样例
+使用 JSON 配置的 MCP 客户端（如 Claude Desktop）可合并以下内容。从 Dock 启动的程序没有终端的 `PATH`，所以 `command` 要写 Python 的绝对路径（在终端运行 `which python3` 查看）。FFmpeg 会自动在 Homebrew 和 MacPorts 的目录中查找。
+
+```json
+{
+  "mcpServers": {
+    "dji-studio": {
+      "command": "/opt/homebrew/bin/python3",
+      "args": ["-m", "dji_studio_cli.mcp_server"],
+      "env": { "PYTHONPATH": "/Users/you/dji-studio-cli/src" }
+    }
+  }
+}
+```
+
+Codex 使用 `~/.codex/config.toml`：
+
+```toml
+[mcp_servers.dji_studio]
+command = "/opt/homebrew/bin/python3"
+args = ["-m", "dji_studio_cli.mcp_server"]
+startup_timeout_sec = 20
+tool_timeout_sec = 7200
+env = { PYTHONPATH = "/Users/you/dji-studio-cli/src" }
+```
+
+## Windows 上的 Codex 配置样例
 
 以下配置供手动合并到 `%USERPROFILE%\.codex\config.toml`。路径使用 TOML 单引号字面量，反斜杠无需转义。
 

@@ -58,10 +58,24 @@ def native_blockers(install, *, screen=None, tools=None, require_interactive=Fal
         blockers.append({"code": "studio_missing", "message": "No usable DJI Studio worker found"})
     if screen is None:
         screen = desktop.desktop_report()
-    if not screen["verified"]:
-        blockers.append({"code": "desktop_incompatible", "message":
-            "Windows requires 3840x2160 at 250% scaling" if IS_WINDOWS else
-            "Check display size, Accessibility and Screen Recording permissions"})
+    if IS_WINDOWS:
+        if not screen["verified"]:
+            blockers.append({"code": "desktop_incompatible", "message": "Windows requires 3840x2160 at 250% scaling"})
+    else:
+        missing = [name for name, allowed in (screen.get("permissions") or {}).items() if not allowed]
+        if missing:
+            blockers.append({"code": "permission_missing", "permissions": missing, "message":
+                f"macOS does not allow {' and '.join(name.replace('_', ' ') for name in missing)}. "
+                + desktop.permission_advice(missing)})
+        # --headless brings its own display and sends input to Studio alone; without it both matter.
+        if require_interactive and not missing and screen.get("accessibility_limited"):
+            blockers.append({"code": "permission_limited", "permissions": ["accessibility"],
+                             "message": desktop.LIMITED + desktop.permission_advice(["accessibility"])})
+        if require_interactive and not screen.get("fits", screen["verified"]):
+            width, height = desktop.WINDOW_SIZE
+            blockers.append({"code": "desktop_incompatible", "message":
+                f"The main display must be at least {width}x{height + desktop.MENU_BAR} points; choose a larger "
+                "size in System Settings > Displays, or use --headless"})
     if (require_interactive or not IS_WINDOWS) and not screen["interactive"]:
         blockers.append({"code": "desktop_locked", "message": "Unlock the desktop for this mode"})
     if tools is None:
@@ -426,6 +440,45 @@ def read_setting(key: str) -> str | None:
         return None
     match = re.search(rf"^{re.escape(key)}=(.*)$", text, flags=re.M)
     return match.group(1).strip() if match else None
+
+
+EXPORT_FOLDERS = ("key_export_folder", "key_export_pano_folder")
+
+
+def export_folder(key: str) -> str | None:
+    """Where Studio writes its next export, for videos or panoramas."""
+    value = read_setting(key)
+    return value[1:-1] if value and len(value) > 1 and value[0] == value[-1] == '"' else value
+
+
+def preset_export_folder(folder: Path) -> bool:
+    """Have Studio start with this export folder; False if that has to be chosen in its dialog.
+
+    Only for a Studio that is not running: it reads the folder when it starts, and
+    takes the desktop instead if the folder is not there. These two entries are
+    the ones its dialog writes; everything else in the file stays as it is.
+    """
+    path, value = app_paths()["settings"], str(folder)
+    if any(character in value for character in '"\\\r\n'):  # Qt would read these as escapes
+        return False
+    if any(character in value for character in ",;="):
+        value = f'"{value}"'
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    changed = text
+    for key in EXPORT_FOLDERS:
+        changed, found = re.subn(rf"^{key}=[^\r\n]*", lambda _: f"{key}={value}", changed, flags=re.M)
+        if found != 1:
+            return False  # not chosen yet, or another format than the known one
+    if changed != text:
+        temp = path.with_name(f"{path.name}.dji-studio-cli")
+        temp.write_bytes(changed.encode("utf-8"))
+        os.chmod(temp, path.stat().st_mode & 0o777)
+        os.replace(temp, path)
+    return True
 
 
 def normalize_win_path(value: str | os.PathLike) -> str:

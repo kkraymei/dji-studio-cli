@@ -35,8 +35,20 @@ EXECUTABLE = "DJIStudio"
 _FRAMEWORKS = "/System/Library/Frameworks/"
 
 
-def _load(name: str) -> ctypes.CDLL:
-    return ctypes.CDLL(f"{_FRAMEWORKS}{name}.framework/{name}")
+def _missing(name: str):
+    """Stands in for something this macOS does not have: only what needs it fails, and says why."""
+    def unavailable(*_arguments):
+        from .errors import CliError, EXIT_UNSUPPORTED
+        raise CliError(EXIT_UNSUPPORTED, "macos_interface_missing",
+                       f"This version of macOS has no {name}, which driving DJI Studio needs. FFmpeg stages still work.")
+    return unavailable
+
+
+def _load(name: str, folder: str = _FRAMEWORKS) -> ctypes.CDLL | None:
+    try:
+        return ctypes.CDLL(f"{folder}{name}.framework/{name}")
+    except OSError:
+        return None
 
 
 _cf = _load("CoreFoundation")
@@ -58,8 +70,10 @@ class _Rect(ctypes.Structure):
     _fields_ = [("origin", _Point), ("size", _Size)]
 
 
-def _declare(library: ctypes.CDLL, name: str, result, *arguments):
-    function = getattr(library, name)
+def _declare(library: ctypes.CDLL | None, name: str, result, *arguments):
+    function = getattr(library, name, None)
+    if function is None:  # private, or withdrawn by Apple: must not stop the commands that never use it
+        return _missing(name)
     function.restype, function.argtypes = result, list(arguments)
     return function
 
@@ -76,6 +90,7 @@ _CFArrayGetCount = _declare(_cf, "CFArrayGetCount", c_long, c_void_p)
 _CFArrayGetValueAtIndex = _declare(_cf, "CFArrayGetValueAtIndex", c_void_p, c_void_p, c_long)
 _CFDictionaryGetCount = _declare(_cf, "CFDictionaryGetCount", c_long, c_void_p)
 _CFDictionaryGetKeysAndValues = _declare(_cf, "CFDictionaryGetKeysAndValues", None, c_void_p, c_void_p, c_void_p)
+_CFDictionaryCreate = _declare(_cf, "CFDictionaryCreate", c_void_p, c_void_p, c_void_p, c_void_p, c_long, c_void_p, c_void_p)
 _CFNumberGetValue = _declare(_cf, "CFNumberGetValue", c_bool, c_void_p, c_int, c_void_p)
 _CFNumberIsFloatType = _declare(_cf, "CFNumberIsFloatType", c_bool, c_void_p)
 _CFBooleanGetValue = _declare(_cf, "CFBooleanGetValue", c_bool, c_void_p)
@@ -166,12 +181,16 @@ def process_path(pid: int) -> str | None:
     return os.fsdecode(buffer.raw[:length]) if length > 0 else None
 
 
-def studio_pids() -> list[int]:
-    """Every running DJI Studio, with or without a window."""
+def _pids_of(executable: str) -> list[int]:
     count = _proc_listallpids(None, 0)
     pids = (c_int * (count + 64))()
     count = _proc_listallpids(pids, ctypes.sizeof(pids))
-    return [pid for pid in pids[:count] if pid > 0 and Path(process_path(pid) or "").name == EXECUTABLE]
+    return [pid for pid in pids[:count] if pid > 0 and Path(process_path(pid) or "").name == executable]
+
+
+def studio_pids() -> list[int]:
+    """Every running DJI Studio, with or without a window."""
+    return _pids_of(EXECUTABLE)
 
 
 def _windows_on_screen() -> list[dict]:
@@ -204,6 +223,8 @@ _AXUIElementCopyElementAtPosition = _declare(_ax, "AXUIElementCopyElementAtPosit
 _AXUIElementGetPid = _declare(_ax, "AXUIElementGetPid", c_int32, c_void_p, ctypes.POINTER(c_int))
 _AXIsProcessTrusted = _declare(_ax, "AXIsProcessTrusted", c_bool)
 _CGPreflightScreenCaptureAccess = _declare(_cg, "CGPreflightScreenCaptureAccess", c_bool)
+_AXIsProcessTrustedWithOptions = _declare(_ax, "AXIsProcessTrustedWithOptions", c_bool, c_void_p)
+_CGRequestScreenCaptureAccess = _declare(_cg, "CGRequestScreenCaptureAccess", c_bool)
 
 
 class Element:
@@ -230,6 +251,18 @@ class Element:
 
     def get(self, attribute: str):
         return _take(self._copy(attribute))
+
+    @property
+    def refused(self) -> bool:
+        """Whether the program does not let this process look at it."""
+        name, value = _cfstring("AXRole"), c_void_p()
+        try:
+            code = _AXUIElementCopyAttributeValue(self._reference, name, ctypes.byref(value))
+        finally:
+            _CFRelease(name)
+        if value.value:
+            _CFRelease(value.value)
+        return code == -25211  # kAXErrorAPIDisabled
 
     def element(self, attribute: str) -> "Element | None":
         reference = self._copy(attribute)
@@ -286,6 +319,14 @@ class Element:
         finally:
             _CFRelease(name)
             _CFRelease(value)
+
+    def set_flag(self, attribute: str, on: bool) -> bool:
+        name = _cfstring(attribute)
+        try:
+            return _AXUIElementSetAttributeValue(
+                self._reference, name, c_void_p.in_dll(_cf, "kCFBooleanTrue" if on else "kCFBooleanFalse")) == 0
+        finally:
+            _CFRelease(name)
 
     def set_frame(self, left: int, top: int, width: int, height: int) -> None:
         """Move and resize a window (macOS may clamp either)."""
@@ -619,6 +660,66 @@ def permissions() -> dict[str, bool]:
     return {"accessibility": _AXIsProcessTrusted(), "screen_recording": _CGPreflightScreenCaptureAccess()}
 
 
+def accessibility_limited() -> bool:
+    """Whether Accessibility is allowed for chosen programs only.
+
+    macOS 27 can allow it for DJI Studio alone and then calls this process
+    trusted. That is enough for --headless. It does not cover what belongs to
+    macOS, such as file panels; the Dock, also Apple's, tells the difference.
+    """
+    return any(Element.application(pid).refused for pid in _pids_of("Dock")[:1])
+
+
+LIMITED = ("Accessibility is allowed for chosen programs such as DJI Studio only. That is enough for --headless, but not for "
+           "using your own mouse and keyboard or a file panel of macOS. ")
+PERMISSION_PANES = {"accessibility": ("Accessibility", "Privacy_Accessibility"),
+                    "screen_recording": ("Screen & System Audio Recording", "Privacy_ScreenCapture")}
+
+
+def responsible_app() -> str | None:
+    """The app macOS asks about when this process wants a permission: Terminal, an editor, an MCP client."""
+    try:
+        find = ctypes.CDLL(None).responsibility_get_pid_responsible_for_pid  # private
+    except AttributeError:
+        return None
+    find.restype, find.argtypes = c_int, [c_int]
+    path = process_path(find(os.getpid()))
+    if not path:
+        return None
+    return next((str(parent) for parent in Path(path).parents if parent.suffix == ".app"), path)
+
+
+def permission_advice(missing: list[str]) -> str:
+    """What to allow, for which app and where."""
+    app = responsible_app()
+    who = f"{Path(app).stem} ({app})" if app else "the app that starts dji-studio (Terminal, your editor or MCP client)"
+    where = "; ".join(f'{PERMISSION_PANES[name][0]}: open "x-apple.systempreferences:com.apple.preference.security?'
+                      f'{PERMISSION_PANES[name][1]}"' for name in missing)
+    return (f"Allow {who} in System Settings > Privacy & Security, then quit and reopen that app. {where}. "
+            "'dji-studio doctor --request-permissions' makes macOS ask and adds the app to the list.")
+
+
+def _ask_accessibility(prompt: bool) -> bool:
+    key = c_void_p.in_dll(_ax, "kAXTrustedCheckOptionPrompt")
+    keys = (c_void_p * 1)(key.value)
+    values = (c_void_p * 1)(c_void_p.in_dll(_cf, "kCFBooleanTrue" if prompt else "kCFBooleanFalse").value)
+    options = _CFDictionaryCreate(None, keys, values, 1, None, None)  # both are constants: nothing to retain
+    try:
+        return _AXIsProcessTrustedWithOptions(options)
+    finally:
+        _CFRelease(options)
+
+
+def request_permissions() -> dict[str, bool]:
+    """Have macOS ask the user for whatever is missing; only the user can grant it."""
+    granted = permissions()
+    if not granted["accessibility"]:
+        _ask_accessibility(True)
+    if not granted["screen_recording"]:
+        _CGRequestScreenCaptureAccess()
+    return permissions()
+
+
 def studio_elements() -> list[Element]:
     """Studio's windows, front to back; none without the accessibility permission."""
     return [child for pid in studio_pids()[:1] for child in Element.application(pid).children if child.role == "AXWindow"]
@@ -703,20 +804,16 @@ def activate_window(window: int, attempts: int = 10) -> bool:
     """
     if message_mode():
         return _activate_silently(window)
-    pid, name = window_pid(window), _cfstring("AXFrontmost")
-    true = c_void_p.in_dll(_cf, "kCFBooleanTrue")
-    try:
-        for attempt in range(attempts):
-            if attempt % 2:
-                subprocess.run(["/usr/bin/open", "-b", BUNDLE_ID], capture_output=True, timeout=10)
-            else:
-                _AXUIElementSetAttributeValue(Element.application(pid)._reference, name, true)
-            if wait_until(lambda: _in_front(pid, window), 0.8, 0.1):
-                time.sleep(0.3)
-                if _in_front(pid, window):
-                    return True
-    finally:
-        _CFRelease(name)
+    pid = window_pid(window)
+    for attempt in range(attempts):
+        if attempt % 2:
+            subprocess.run(["/usr/bin/open", "-b", BUNDLE_ID], capture_output=True, timeout=10)
+        else:
+            Element.application(pid).set_flag("AXFrontmost", True)
+        if wait_until(lambda: _in_front(pid, window), 0.8, 0.1):
+            time.sleep(0.3)
+            if _in_front(pid, window):
+                return True
     return False
 
 
@@ -764,7 +861,7 @@ def _in_front(pid: int, window: int) -> bool:
 
 # --- Silent mode ----------------------------------------------------------------------------
 
-_skylight = ctypes.CDLL("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight")
+_skylight = _load("SkyLight", "/System/Library/PrivateFrameworks/")
 _SLPSPostEventRecordTo = _declare(_skylight, "SLPSPostEventRecordTo", c_int32, c_void_p, c_void_p)
 _SLPSGetFrontProcess = _declare(_skylight, "_SLPSGetFrontProcess", c_int32, c_void_p)
 _SLSMainConnectionID = _declare(_skylight, "SLSMainConnectionID", c_int)
@@ -859,7 +956,10 @@ def _silent_mark() -> Path:
 
 
 def _started(pid: int) -> str:
-    return subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
+    # ps writes the date in the caller's language: a Chinese terminal and an MCP client
+    # without LANG would not recognise the same Studio.
+    return subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
+                          env={**os.environ, "LC_ALL": "C"}).stdout.strip()
 
 
 def remember_silent_studio() -> None:
@@ -880,12 +980,7 @@ def silent_studio(pid: int) -> bool:
 def show_studio(shown: bool) -> None:
     """Hide or show Studio's windows without bringing it to the front."""
     for pid in studio_pids()[:1]:
-        name = _cfstring("AXHidden")
-        try:
-            _AXUIElementSetAttributeValue(Element.application(pid)._reference, name,
-                                          c_void_p.in_dll(_cf, "kCFBooleanFalse" if shown else "kCFBooleanTrue"))
-        finally:
-            _CFRelease(name)
+        Element.application(pid).set_flag("AXHidden", not shown)
 
 
 def studio_shown() -> bool:
@@ -948,8 +1043,11 @@ class Picture:
         return red, green, blue
 
     def save_png(self, path: Path) -> None:
-        rows = b"".join(b"\0" + bytes(value for i in range(y * self.width * 4, (y + 1) * self.width * 4, 4)
-                                      for value in self.data[i:i + 3]) for y in range(self.height))
+        colours = bytearray(self.width * self.height * 3)
+        for channel in range(3):
+            colours[channel::3] = self.data[channel:self.width * self.height * 4:4]
+        stride = self.width * 3
+        rows = b"".join(b"\0" + colours[at:at + stride] for at in range(0, len(colours), stride))
 
         def chunk(kind: bytes, body: bytes) -> bytes:
             return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
@@ -986,13 +1084,16 @@ _IOPMAssertionRelease = _declare(_iokit, "IOPMAssertionRelease", c_int32, c_uint
 
 
 @contextlib.contextmanager
-def keep_awake():
+def keep_awake(display: bool = False):
     """Stop macOS from sleeping when idle until the block ends.
 
-    The display may still turn off, and the lid, the Sleep command or a low
-    battery still win. macOS drops the request by itself if this process dies.
+    With ``display`` the screen stays on as well: once it is off macOS locks it,
+    and Studio cannot be driven behind a locked screen. The lid, the Sleep
+    command or a low battery still win. macOS drops the request by itself if
+    this process dies.
     """
-    kind, reason, assertion = _cfstring("PreventUserIdleSystemSleep"), _cfstring("dji-studio is running a job"), c_uint32()
+    kind = _cfstring("PreventUserIdleDisplaySleep" if display else "PreventUserIdleSystemSleep")
+    reason, assertion = _cfstring("dji-studio is running a job"), c_uint32()
     try:
         held = _IOPMAssertionCreateWithName(kind, 255, reason, ctypes.byref(assertion)) == 0
     finally:
@@ -1017,28 +1118,45 @@ def _lock_directory() -> Path:
     return Path.home() / "Library" / "Application Support" / "dji-studio-cli" / "locks"
 
 
+def _lock_file(path: Path) -> int | None:
+    """Open and lock the file, or None if another process has it."""
+    while True:
+        descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(descriptor)
+            return None
+        # The last owner may have removed the file between the two calls. Its
+        # lock then guards nothing: others would lock the new file.
+        try:
+            if os.path.samestat(os.fstat(descriptor), os.stat(path)):
+                return descriptor
+        except FileNotFoundError:
+            pass
+        os.close(descriptor)
+
+
 @contextlib.contextmanager
 def exclusive(name: str):
     """Yield True while this process alone holds the named lock, False if another one has it.
 
     The kernel frees the lock when its owner dies, so a killed run never leaves
-    a stale one; the empty file itself stays. The owning thread may take it again.
+    a stale one. The file goes with the lock, except Studio's, which is always
+    the same one; there is one per workflow file otherwise, and they would pile
+    up. The owning thread may take it again.
     """
+    keep = name == STUDIO_LOCK
     name, me = LOCK_PREFIX + name, threading.get_ident()
     with _held_guard:
         entry = _held_locks.get(name)
         if entry is None:
             directory = _lock_directory()
             directory.mkdir(parents=True, exist_ok=True)
-            descriptor = os.open(directory / name, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(descriptor)
-                held = False
-            else:
+            descriptor = _lock_file(directory / name)
+            held = descriptor is not None
+            if held:
                 _held_locks[name] = entry = [me, 0, descriptor]
-                held = True
         else:
             held = entry[0] == me
         if held:
@@ -1051,6 +1169,9 @@ def exclusive(name: str):
                 entry[1] -= 1
                 if not entry[1]:
                     del _held_locks[name]
+                    if not keep:
+                        with contextlib.suppress(OSError):
+                            os.unlink(_lock_directory() / name)  # while it is still locked, see _lock_file
                     os.close(entry[2])
 
 
@@ -1070,9 +1191,12 @@ def desktop_report() -> dict:
     """Main screen size in points and whether Studio's window can be driven on it."""
     size, granted = _CGDisplayBounds(_CGMainDisplayID()).size, permissions()
     width, height = int(size.width), int(size.height)
+    fits = width >= WINDOW_SIZE[0] and height >= WINDOW_SIZE[1] + MENU_BAR
     return {
         "width": width, "height": height, "permissions": granted,
-        "verified": width >= WINDOW_SIZE[0] and height >= WINDOW_SIZE[1] + MENU_BAR and all(granted.values()),
+        "accessibility_limited": granted["accessibility"] and accessibility_limited(),
+        "fits": fits,  # does not matter with --headless, which brings its own display
+        "verified": fits and all(granted.values()),
         "interactive": input_desktop_available(),
     }
 

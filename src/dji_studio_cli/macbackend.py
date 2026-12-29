@@ -60,9 +60,13 @@ def _center(rect: WindowRect) -> tuple[int, int]:
 class MacStudioBackend(StudioGuiBackend):
     """See the module text. ``name`` stays the same: the ledger and the queue logic key on it."""
 
+    export_folder: Path | None = None  # where the coming export goes; known before Studio is started
+
     # --- window ---------------------------------------------------------------------------
 
     def _launch_worker(self) -> None:
+        if self.export_folder and not macos.studio_pids():
+            studio.preset_export_folder(self.export_folder)  # else _set_folder chooses it in the dialog
         # Silent: not brought to the front, and hidden until its window is on the private display.
         # The variable stops Qt from bringing the whole program forward whenever Studio raises its window.
         silent = ["-g", "-j", "--env", "QT_MAC_SET_RAISE_PROCESS=0"] if macos.message_mode() else []
@@ -135,9 +139,11 @@ class MacStudioBackend(StudioGuiBackend):
         if not all(granted.values()):
             missing = " and ".join(name.replace("_", " ") for name, allowed in granted.items() if not allowed)
             raise CliError(EXIT_UNSUPPORTED, "permission_missing",
-                           f"macOS does not let this program use {missing}. Allow the app that starts dji-studio (Terminal, "
-                           "your editor or MCP client) in System Settings > Privacy & Security, then restart that app.",
+                           f"macOS does not let this program use {missing}. "
+                           + macos.permission_advice([name for name, allowed in granted.items() if not allowed]),
                            permissions=granted)
+        if not macos.message_mode() and macos.accessibility_limited():
+            raise CliError(EXIT_UNSUPPORTED, "permission_limited", macos.LIMITED + macos.permission_advice(["accessibility"]))
         launched = not macos.studio_pids()
         if macos.message_mode():
             if launched:
@@ -326,6 +332,9 @@ class MacStudioBackend(StudioGuiBackend):
         """Pick a file or folder in the system's open panel by its full path."""
         def failed(step: str) -> CliError:
             self._refuse_system_prompt()
+            if macos.accessibility_limited():
+                return CliError(EXIT_UNSUPPORTED, "permission_limited", f"The file panel {step}: {path}. "
+                                + macos.LIMITED + macos.permission_advice(["accessibility"]))
             return CliError(EXIT_EXPORT, f"{what}_picker_failed", f"The file panel {step}: {path}")
 
         panel = wait_until(self._file_panel, 6.0, 0.2)
@@ -445,12 +454,24 @@ class MacStudioBackend(StudioGuiBackend):
     @staticmethod
     def _scrolled(before, after) -> int:
         """How many points the cards moved up between two pictures (less than one row)."""
-        columns, rows = range(262, 1230, 23), range(300, 480)
+        shifts, rows = range(0, CARD_STEP[1] - 30), range(300, 480)
 
-        def difference(shift: int) -> int:
-            return sum(abs(a - b) for y in rows for x in columns
-                       for a, b in zip(before.pixel(x, y + shift)[1:2], after.pixel(x, y)[1:2]))
-        return min(range(0, CARD_STEP[1] - 30), key=difference)
+        def green(picture, y: int) -> bytes:
+            start = y * picture.width * 4 + 1
+            return picture.data[start + 262 * 4:start + 1230 * 4:23 * 4]
+        old = [green(before, y) for y in range(rows.start, rows.stop + shifts.stop)]
+        new = [green(after, y) for y in rows]
+        best, least = 0, None
+        for shift in shifts:
+            total = 0
+            for a, b in zip(old[shift:], new):
+                if a != b:
+                    total += sum(map(abs, map(int.__sub__, a, b)))
+                if least is not None and total >= least:
+                    break  # no better than a smaller shift
+            else:
+                best, least = shift, total
+        return best
 
     def create_draft(self, materials: list[str | Path], deadline: float) -> DraftInfo:
         paths = [Path(item).expanduser().resolve() for item in materials]
@@ -480,9 +501,11 @@ class MacStudioBackend(StudioGuiBackend):
         pause(2.5)
         self._clear_dialogs(hwnd)  # the first-use tutorial
 
+        self._activate(hwnd)
+        self._hand_over(paths)
         for index, path in enumerate(paths):
             card = self._import(hwnd, path, remaining)
-            self._append(hwnd, card, first=index == 0)
+            self._append(hwnd, card, first=index == 0, alone=len(set(paths)) == 1)
             pause(2.5)
             self._clear_dialogs(hwnd)  # e.g. the tutorial for a first panorama
 
@@ -514,26 +537,42 @@ class MacStudioBackend(StudioGuiBackend):
         """Bring one file into the draft's library and return its card."""
         self._activate(hwnd)
         cards = self._cards(path.name)
-        if cards:  # the same file again; if it is another one of that name, verify_draft notices
-            return cards[0]
-        self._click_at(*IMPORT)
-        self._choose_in_panel(path, "import")
+        if cards:  # used before, or handed over; if it is another one of that name, verify_draft notices
+            time.sleep(1.5)  # the thumbnail and metadata, without which it cannot be dragged
+            return self._cards(path.name)[0]
+        card = self._imported(path, remaining(15))
+        if not card:
+            self._click_at(*IMPORT)
+            self._choose_in_panel(path, "import")
+            card = self._imported(path, remaining(40))
+        if not card:
+            raise CliError(EXIT_EXPORT, "import_not_accepted", f"Studio did not import {path.name}")
+        time.sleep(1.5)  # the thumbnail and metadata, without which it cannot be dragged
+        return self._cards(path.name)[0]
 
-        def ready() -> Element | None:
-            cards = self._cards(path.name)
-            return cards[0] if cards else None
-        limit = remaining(40)
+    def _hand_over(self, paths: list[Path]) -> None:
+        """Give Studio the files as Finder's "Open With" does.
+
+        That needs no file panel, which belongs to macOS and stays closed to a
+        program that may only control Studio. All at once, into the still empty
+        draft: later Studio asks whether to start another one. -g leaves the
+        user's program in front.
+        """
+        subprocess.run(["/usr/bin/open", "-g", "-a", self.install["install_dir"], *map(str, dict.fromkeys(paths))],
+                       capture_output=True, timeout=30)
+
+    def _imported(self, path: Path, limit: float) -> Element | None:
+        """The file's card once Studio shows it; None if it does not in time."""
         ends = time.monotonic() + limit
         while time.monotonic() < ends:
-            card = wait_until(ready, 1.0, 0.25)
-            if card:
-                time.sleep(1.5)  # the thumbnail and metadata, without which it cannot be dragged
-                return card
+            cards = wait_until(lambda: self._cards(path.name), 1.0, 0.25)
+            if cards:
+                return cards[0]
             self._refuse_system_prompt()
-        raise CliError(EXIT_EXPORT, "import_not_accepted", f"Studio did not import {path.name}")
+        return None
 
-    def _append(self, hwnd: int, card: Element, first: bool) -> None:
-        """Drag a card behind the last clip of the main track."""
+    def _append(self, hwnd: int, card: Element, first: bool, alone: bool = True) -> None:
+        """Drag a card behind the last clip of the main track; ``alone``: it is the only one in the library."""
         self._activate(hwnd)
         left, top, right, bottom = LIBRARY
         for _ in range(40):
@@ -546,6 +585,10 @@ class MacStudioBackend(StudioGuiBackend):
             time.sleep(0.15)
         else:
             raise CliError(EXIT_EXPORT, "library_card_not_visible", f"The library does not scroll to {card.title}")
+        if not alone:
+            # Files that came in together are all selected, and would all be dragged.
+            self._click_at(x, y - 12)
+            time.sleep(0.8)  # else the drag begins as a double click
         target = TIMELINE if first else self._after_last_clip()
         self._send(lambda: macos.drag_slow(*self._at(x, y - 12), *self._at(*target)))
 
@@ -567,17 +610,19 @@ class MacStudioBackend(StudioGuiBackend):
         mistaken for one that arrived.
         """
         for _ in range(20):
+            hidden = False
             self._press("home")
             if wait_until(lambda: abs((self._playhead() or 0) - TRACK_START) <= 2, 1.5, 0.15):
                 self._press("end")
                 x = wait_until(lambda: (self._playhead() or 0) > TRACK_START + 4 and self._playhead(), 1.5, 0.15)
+                hidden = not x and self._playhead() is None  # it went there, but past the visible part
             else:
                 x = None
-            if not x:
+            if not x and not hidden:
                 # The keyboard still belongs to another part of the window: hand it to the timeline.
                 self._click_at(*EMPTY_TIMELINE)
                 time.sleep(0.3)
-            elif x < 1180:
+            elif x and x < 1180:
                 time.sleep(0.3)
                 return self._playhead() or x
             else:
@@ -658,6 +703,8 @@ class MacStudioBackend(StudioGuiBackend):
             raise CliError(EXIT_INPUT, "range_changed", "Draft range changed while preparing the export")
         staging = Path(spec.staging_path)
         staging.parent.mkdir(parents=True, exist_ok=True)
+        self.export_folder = staging.parent
+        self._restart_for_folder()
         before = studio.max_compose_id()
         with self._foreground():
             hwnd, _rect = self.ensure_draft_open(draft, max(5.0, min(self.launch_timeout, deadline - time.monotonic())))
@@ -867,10 +914,24 @@ class MacStudioBackend(StudioGuiBackend):
             time.sleep(0.5)
         raise CliError(EXIT_EXPORT, "export_option_failed", "Studio did not take an option of the export dialog; nothing was exported")
 
+    def _restart_for_folder(self) -> None:
+        """Silent mode: close a Studio that has another export folder, so that it starts again with this one.
+
+        That needs no file panel. It is our own Studio, its drafts are saved, and
+        it is left alone while it encodes.
+        """
+        if (macos.message_mode() and macos.studio_pids()
+                and not all(self._exports_to(self.export_folder, setting) for setting in studio.EXPORT_FOLDERS)
+                and not studio.query_database("SELECT id FROM composeList WHERE state=1")):
+            macos.quit_studio(15.0)
+
+    @staticmethod
+    def _exports_to(folder: Path, setting: str) -> bool:
+        return studio.normalize_win_path(studio.export_folder(setting) or "") == studio.normalize_win_path(folder)
+
     def _set_folder(self, folder: Path, setting: str) -> None:
         """Studio remembers one folder for videos and another for panoramas."""
-        def current() -> bool:
-            return studio.normalize_win_path(studio.read_setting(setting) or "") == studio.normalize_win_path(folder)
+        current = lambda: self._exports_to(folder, setting)
         if current():
             return
         rect = self._name_field().rect

@@ -9,7 +9,7 @@ from . import PANORAMA_8K, PANORAMA_PRESETS, studio
 from .draft_verify import verify_draft
 from .errors import CliError, EXIT_EXPORT, EXIT_INPUT, EXIT_TIMEOUT, EXIT_UNSUPPORTED
 from .models import DraftInfo, JobSpec, NativeTask
-from .host import IS_WINDOWS
+from .host import IS_MAC, IS_WINDOWS
 if IS_WINDOWS:
     from .windows import (
         WindowRect, activate_window, click, drag_slow, find_dji_window, paste_text,
@@ -19,7 +19,7 @@ if IS_WINDOWS:
     )
 else:
     # macbackend replaces everything that touches the window; what it inherits needs only these.
-    from .macos import WindowRect, find_dji_window, studio_windows_by_desktop, wait_until
+    from .macos import WindowRect, find_dji_window, message_mode, studio_windows_by_desktop, wait_until
 
 # Coordinates were recorded on the verified 3840x2160 desktop. They are
 # expressed relative to the Studio window so moving the window does not break
@@ -167,7 +167,7 @@ class StudioGuiBackend:
         if not self.install.get("worker") or not Path(self.install["worker"]).is_file():
             raise CliError(EXIT_UNSUPPORTED, "studio_missing", "DJI Studio worker executable was not found")
 
-        blockers = studio.native_blockers(self.install)
+        blockers = studio.native_blockers(self.install, require_interactive=IS_MAC and not message_mode())
         if blockers:
             raise CliError(EXIT_UNSUPPORTED, blockers[0]["code"], blockers[0]["message"])
 
