@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from dji_studio_cli import cli, ffstage, headless, media, mcp_server, updater
-from dji_studio_cli.host import IS_WINDOWS, desktop
+from dji_studio_cli.host import IS_MAC, IS_WINDOWS, desktop
 
 windows_only = pytest.mark.skipif(not IS_WINDOWS, reason="drives Windows' own window functions")
 
@@ -29,8 +29,13 @@ def engine(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _clean_cli_environment(monkeypatch):
+def _clean_cli_environment(monkeypatch, tmp_path_factory):
     for name in (cli.FORBID_GUI_ENV, mcp_server.ALLOW_GUI_ENV, headless.CHILD_ENV, cli.STUDIO_HELD_ENV, updater.AUTO_CHECK_ENV):
         monkeypatch.delenv(name, raising=False)
     # Not the real locks: a render or another test run may be holding those.
     monkeypatch.setattr(desktop, "LOCK_PREFIX", f"{desktop.LOCK_PREFIX}test-{os.getpid()}-")
+    if IS_MAC:  # there they are files, which do not belong in the user's Library
+        locks = tmp_path_factory.getbasetemp() / "state" / "locks"
+        monkeypatch.setattr(desktop, "_lock_directory", lambda: locks)
+    # Plans ask whether Studio can be driven here: not a matter of this machine's screen and permissions.
+    monkeypatch.setattr(desktop, "desktop_report", lambda: {"verified": True, "interactive": True})

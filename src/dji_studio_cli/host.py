@@ -63,6 +63,17 @@ def same_name_key(path: str | os.PathLike) -> str:
     return unicodedata.normalize("NFC", text).casefold()
 
 
+def is_system_file(relative: Path) -> bool:
+    """Whether macOS made this file on a card or share: it has a video's name but is none.
+
+    On exFAT and network volumes every ``DJI_0001.OSV`` that a Mac touched has a
+    small ``._DJI_0001.OSV`` beside it, and deleted recordings stay in ``.Trashes``.
+    Windows shows both, as ordinary files, on a card that was used with a Mac.
+    """
+    return relative.name.startswith("._") or not {".Trashes", ".Trash", ".Spotlight-V100", ".fseventsd",
+                                                  ".TemporaryItems", ".DocumentRevisions-V100"}.isdisjoint(relative.parts)
+
+
 def tool_directories() -> list[Path]:
     """Where to look for ffmpeg after PATH.
 
@@ -71,5 +82,19 @@ def tool_directories() -> list[Path]:
     """
     if not IS_MAC:
         return []
-    return [Path(root) / part for root in ("/opt/homebrew", "/usr/local")
-            for part in ("opt/ffmpeg-full/bin", "bin")]
+    return [*(Path(root) / part for root in ("/opt/homebrew", "/usr/local")
+              for part in ("opt/ffmpeg-full/bin", "bin")), Path("/opt/local/bin")]  # the last is MacPorts
+
+
+def vulkan_environment() -> dict[str, str] | None:
+    """The environment in which ffmpeg finds the Vulkan loader; None for the usual one.
+
+    ffmpeg opens ``libvulkan.dylib`` by name only, and macOS does not look for
+    that where Homebrew on Apple silicon and MacPorts put it. The variable cannot
+    come from a shell: macOS removes it whenever /bin/sh or /usr/bin/env runs.
+    """
+    if not IS_MAC:
+        return None
+    name = "DYLD_FALLBACK_LIBRARY_PATH"
+    usual = os.environ.get(name) or f"{Path.home()}/lib:/usr/local/lib:/usr/lib"  # setting it replaces the default
+    return {**os.environ, name: f"{usual}:/opt/homebrew/lib:/opt/local/lib"}

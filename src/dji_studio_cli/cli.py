@@ -18,8 +18,8 @@ from .errors import (
     EXIT_UNSUPPORTED,
 )
 from .models import JobResult, JobSpec, last_json_object
-from . import headless, media, studio, updater
-from .host import IS_MAC, desktop as platform
+from . import ffstage, headless, media, studio, updater
+from .host import IS_MAC, desktop as platform, is_system_file, same_name_key
 
 STUDIO_LOCK, exclusive, keep_awake = platform.STUDIO_LOCK, platform.exclusive, platform.keep_awake
 close_window, find_dji_window = platform.close_window, platform.find_dji_window
@@ -55,7 +55,8 @@ def hold_studio():
         before = os.environ.get(STUDIO_HELD_ENV)
         os.environ[STUDIO_HELD_ENV] = "1"
         try:
-            yield True
+            with keep_awake(display=True):  # a screen that turns off locks itself, and the next clip fails
+                yield True
         finally:
             if before is None:
                 os.environ.pop(STUDIO_HELD_ENV, None)
@@ -115,6 +116,8 @@ def _error_result(error: CliError, backend: str = "dji-studio-gui", input_value=
 
 def cmd_doctor(args) -> int:
     from . import capabilities
+    if getattr(args, "request_permissions", False):
+        platform.request_permissions()
     install = studio.find_install()
     window = find_dji_window()
     try:
@@ -243,7 +246,12 @@ def cmd_doctor(args) -> int:
               f"--headless runs Studio on WinSta0\\{headless.DESKTOP_NAME} without user input)"))
         print(f"Tools: ffmpeg={'ok' if ffmpeg else 'missing'}, ffprobe={'ok' if ffprobe else 'missing'}")
         if IS_MAC:
+            reframe = report["tools"]["reframe"]
+            print(f"Reframe: {reframe['engine']}" + (f" ({reframe['hint']})" if "hint" in reframe else ""))
             granted = desktop["permissions"]
+            if desktop.get("accessibility_limited"):
+                print("Accessibility covers chosen programs only: use --headless" + (
+                      " (ready)" if report["headless"]["ready"] else ""))
             print(f"Desktop: {desktop['width']}x{desktop['height']} points, {'unlocked' if desktop['interactive'] else 'LOCKED'}; "
                   + ", ".join(f"{name.replace('_', ' ')} {'allowed' if ok else 'NOT ALLOWED'}" for name, ok in granted.items()))
         else:
@@ -254,6 +262,10 @@ def cmd_doctor(args) -> int:
     return EXIT_OK if supported else EXIT_UNSUPPORTED
 
 
+REFRAME_HINT = ("effects.reframe works on the CPU. It uses the GPU once ffmpeg has v360_vulkan and libplacebo "
+                "(Homebrew: ffmpeg-full) and a Vulkan 1.3 driver (Homebrew: molten-vk)")
+
+
 def _describe_mac(report: dict) -> None:
     """What differs on macOS in the doctor report."""
     report["backend"]["modes"]["headless"].update(
@@ -261,6 +273,8 @@ def _describe_mac(report: dict) -> None:
         borrows_pointer="for about a tenth of a second per click in Studio's dialogs, only while the mouse rests")
     report["backend"]["requires_permissions"] = ["accessibility", "screen_recording"]
     report["backend"]["accepts"][0] = "registered drafts (id, name or folder), optionally with --range (default: the whole timeline)"
+    gpu = ffstage.vulkan_device() is not None
+    report["tools"]["reframe"] = {"engine": "gpu" if gpu else "cpu", **({} if gpu else {"hint": REFRAME_HINT})}
     report["presets"].pop(AVC_PRESET)
     report["presets"][EIGHT_BIT_PRESET] = {
         "verified": True, "input": "8-bit sources, for which Studio cannot switch to 10 bits",
@@ -332,6 +346,7 @@ def cmd_export(args) -> int:
                 if final.exists() or Path(args.output).expanduser().is_symlink():
                     raise CliError(EXIT_INPUT, "output_exists", f"Refusing to overwrite existing output: {final}")
                 import_path = media.studio_import_path(raw_source, ledger.state_dir)
+                backend.export_folder = ledger.state_dir / "staging"  # macOS: Studio starts with it
                 draft = backend.create_draft([import_path], deadline)
                 if target_range is None or target_range == (0, draft.timeline_ticks):
                     draft = backend.mark_full_range(draft, deadline)
@@ -567,6 +582,7 @@ def _run_raw_batch(source: Path, output_dir: Path, args) -> int:
         return reject(EXIT_INPUT, "batch_same_directory", "Use a separate output directory")
     files = sorted(p for p in source.rglob("*") if p.is_file()
                    and ".dji-studio-cli" not in p.parts
+                   and not is_system_file(p.relative_to(source))
                    and not (output_dir != source and output_dir.is_relative_to(source) and p.is_relative_to(output_dir))
                    and p.suffix.lower() in {".osv", ".mp4", ".mov", ".m4v"})
     if not files:
@@ -575,7 +591,7 @@ def _run_raw_batch(source: Path, output_dir: Path, args) -> int:
         emit({"type": "summary", "total": 0, "succeeded": 0, "skipped": 0, "failed": 1, "partial": False, "exit_code": EXIT_INPUT, "elapsed_ms": 0})
         return EXIT_INPUT
     targets = [(output_dir / f.relative_to(source)).with_suffix(".mp4").resolve() for f in files]
-    if len(set(targets)) != len(files):
+    if len({same_name_key(target) for target in targets}) != len(files):
         return reject(EXIT_INPUT, "batch_output_conflict", "Multiple source files map to the same MP4")
     current = find_dji_window()
     recovering = None
@@ -727,6 +743,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = sub.add_parser("doctor", help="report installation, backend, tools, and drafts")
     doctor.add_argument("--json", action="store_true")
+    if IS_MAC:
+        doctor.add_argument("--request-permissions", action="store_true",
+                            help="have macOS ask for Accessibility and Screen Recording if they are missing")
     doctor.set_defaults(func=cmd_doctor)
     from . import capabilities
     describe = sub.add_parser("describe", help="JSON backend contract; no Studio or draft access")
@@ -897,13 +916,22 @@ def studio_busy() -> CliError:
                     "Another dji-studio command is driving Studio; wait for it to finish, then run this again")
 
 
+def _still_encoding(code: int) -> bool:
+    """Whether the hidden Studio has to stay for --resume after a command that ended with this code."""
+    if code == EXIT_PARTIAL and IS_MAC:
+        # Some clips failed, which need not mean that one still runs. A Studio left
+        # behind with a draft open would refuse the next command.
+        return bool(studio.query_database("SELECT id FROM composeList WHERE state=1"))
+    return code in (EXIT_TIMEOUT, EXIT_PARTIAL)
+
+
 def _run_command(args) -> int:
     code = int(args.func(args))
     if getattr(args, "headless", False) and headless.is_child() and code != EXIT_OK:
         # The user cannot see the hidden desktop: keep a picture of Studio's
         # state for diagnosis before anything is closed.
         headless.save_failure_screenshot(args.command)
-    if getattr(args, "headless", False) and headless.is_child() and code not in (EXIT_TIMEOUT, EXIT_PARTIAL):
+    if getattr(args, "headless", False) and headless.is_child() and not _still_encoding(code):
         # Nothing is left running in the hidden Studio: close it so it does not
         # hold memory invisibly. A timed-out export keeps it for --resume.
         _close_test_studio(15.0)

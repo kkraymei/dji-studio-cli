@@ -28,6 +28,7 @@ from pathlib import Path
 
 from . import analysis, ffstage, level as level_stage, media
 from .errors import CliError, EXIT_INPUT, EXIT_VALIDATION
+from .host import vulkan_environment
 from .ffstage import ENCODERS, check_keys as _keys, number as _num, spec_error as _error
 
 EFFECT_KEYS = {"reframe", "stabilize", "crop", "scale", "denoise", "grade", "lut", "sharpen", "video", "timeout"}
@@ -342,8 +343,8 @@ def graph(params: dict, stab_pass: int | None = None, correction=None,
 
 # --- render ---------------------------------------------------------------------
 
-def _run(command: list[str], cwd: str, timeout: float, what: str) -> None:
-    ffstage.run(command, timeout, what, cwd=cwd, timeout_code="effects_timeout", failed_code="effects_ffmpeg_failed")
+def _run(command: list[str], cwd: str, timeout: float, what: str, env: dict[str, str] | None = None) -> None:
+    ffstage.run(command, timeout, what, cwd=cwd, env=env, timeout_code="effects_timeout", failed_code="effects_ffmpeg_failed")
 
 
 def is_equirectangular(info: dict) -> bool:
@@ -388,6 +389,7 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
         def encode(device: str | None) -> str:
             """Render to ``temp``, with the view on Vulkan GPU ``device`` or on the CPU; returns the filter chain."""
             gpu = device is not None
+            env = vulkan_environment() if gpu else None
             tags = _color_tags(source) if gpu else None
             if params["reframe"] and (params["reframe"]["keyframes"] or correction):
                 (Path(work) / "view.cmd").write_text(
@@ -399,11 +401,11 @@ def render(source: Path, output: Path, params: dict, on_verified=None) -> dict:
                     *ffstage.hwaccel_args(str(source)), "-i", str(source)]
             if params["stabilize"]:
                 _run(base + ["-map", "0:v:0", "-vf", graph(params, 1, correction, tags), "-f", "null", "-"],
-                     work, timeout, "stabilisation analysis")
+                     work, timeout, "stabilisation analysis", env)
             chain = graph(params, correction=correction, gpu_tags=tags)
             _run(base + ["-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-vf", chain,
                          *ffstage.encoder_args(encoder, params["video"]["quality"]), "-c:a", "copy",
-                         "-movflags", "+faststart", "-f", "mp4", str(temp)], work, timeout, "effects render")
+                         "-movflags", "+faststart", "-f", "mp4", str(temp)], work, timeout, "effects render", env)
             return chain
 
         device = ffstage.vulkan_device() if params["reframe"] else None

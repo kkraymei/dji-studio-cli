@@ -2,15 +2,37 @@
 # Run the CLI from this checkout on macOS (dji-studio.cmd does the same on Windows).
 ROOT=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd) || exit 1
 export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+
+recent() {
+    "$1" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null
+}
+
+# macOS' own python3 is 3.9, or only a stub that offers to install the developer
+# tools, so it comes last. Programs started from the Dock do not have Homebrew in PATH.
+find_python() {
+    first=$(command -v python3)
+    for name in ${first:+"$first"} python3.14 python3.13 python3.12 python3.11 \
+            /opt/homebrew/bin/python3 /usr/local/bin/python3 /opt/local/bin/python3 \
+            /opt/homebrew/bin/python3.14 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11 \
+            /usr/local/bin/python3.14 /usr/local/bin/python3.13 /usr/local/bin/python3.12 /usr/local/bin/python3.11 \
+            /opt/anaconda3/bin/python3 /opt/miniconda3/bin/python3 /opt/homebrew/Caskroom/miniconda/base/bin/python3 \
+            "$HOME/anaconda3/bin/python3" "$HOME/miniconda3/bin/python3" "$HOME/miniforge3/bin/python3"; do
+        found=$(command -v "$name") || continue
+        [ "$found" != /usr/bin/python3 ] && recent "$found" && { echo "$found"; return; }
+    done
+    [ -x /usr/bin/python3 ] && /usr/bin/xcode-select -p >/dev/null 2>&1 && recent /usr/bin/python3 && echo /usr/bin/python3
+}
+
 if [ -x "$ROOT/.venv/bin/python" ]; then
     PYTHON=$ROOT/.venv/bin/python
 elif [ -n "$DJI_STUDIO_PYTHON" ]; then
     PYTHON=$DJI_STUDIO_PYTHON
 else
-    PYTHON=$(command -v python3) || { echo "dji-studio: Python 3.11+ was not found. Create .venv or set DJI_STUDIO_PYTHON." >&2; exit 3; }
+    PYTHON=$(find_python)
+    [ -n "$PYTHON" ] || { echo "dji-studio: Python 3.11+ was not found. Install it (brew install python), create .venv or set DJI_STUDIO_PYTHON." >&2; exit 3; }
 fi
-if ! "$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
-    echo "dji-studio: $PYTHON is older than Python 3.11. Create .venv or set DJI_STUDIO_PYTHON." >&2
+if ! recent "$PYTHON"; then
+    echo "dji-studio: $PYTHON is not Python 3.11 or newer. Create .venv or set DJI_STUDIO_PYTHON." >&2
     exit 3
 fi
 exec "$PYTHON" -m dji_studio_cli "$@"
