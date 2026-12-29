@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 200" width="1080" height="200" role="img" aria-labelledby="title">
+  <title id="title">DJI production paths</title>
+  <g font-family="Arial, sans-serif">
+    <rect x="0" y="0" width="1080" height="200" rx="14" fill="#0e1725"/>
+    <text x="34" y="65" font-size="18" fill="#69d6ff" font-weight="700" text-anchor="start">RAW OSV</text>
+    <rect x="164" y="24" width="240" height="64" rx="8" fill="#1d293b"/>
+    <text x="284" y="64" font-size="22" fill="#f5f7fe" font-weight="600" text-anchor="middle">DJI Studio</text>
+    <path d="M420 56h36m-9 -9 9 9-9 9" fill="none" stroke="#69d6ff" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="474" y="24" width="240" height="64" rx="8" fill="#1d293b"/>
+    <text x="594" y="64" font-size="22" fill="#f5f7fe" font-weight="600" text-anchor="middle">Stitched media</text>
+    <path d="M730 56h36m-9 -9 9 9-9 9" fill="none" stroke="#69d6ff" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="784" y="24" width="240" height="64" rx="8" fill="#1d293b"/>
+    <text x="904" y="64" font-size="22" fill="#69d6ff" font-weight="600" text-anchor="middle">FFmpeg</text>
+    <text x="34" y="153" font-size="18" fill="#69d6ff" font-weight="700" text-anchor="start">VIDEO</text>
+    <rect x="164" y="112" width="240" height="64" rx="8" fill="#1d293b"/>
+    <text x="284" y="152" font-size="22" fill="#f5f7fe" font-weight="600" text-anchor="middle">FFmpeg</text>
+    <path d="M420 144h36m-9 -9 9 9-9 9" fill="none" stroke="#69d6ff" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="474" y="112" width="240" height="64" rx="8" fill="#1d293b"/>
+    <text x="594" y="152" font-size="22" fill="#f5f7fe" font-weight="600" text-anchor="middle">FCP 7 XML + media</text>
+    <path d="M730 144h36m-9 -9 9 9-9 9" fill="none" stroke="#69d6ff" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="784" y="112" width="240" height="64" rx="8" fill="#1d293b"/>
+    <text x="904" y="152" font-size="22" fill="#69d6ff" font-weight="600" text-anchor="middle">Premiere Pro</text>
+  </g>
+</svg>
