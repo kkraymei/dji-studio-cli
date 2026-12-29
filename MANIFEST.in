@@ -1,0 +1,6 @@
+# Shared updater assets: carried by the sdist when present at the source root.
+include creative_update.py
+include UPDATE.md
+include dji-studio dji-studio.cmd THIRD_PARTY_NOTICES.md
+recursive-include docs *.md
+recursive-include tests *.py
